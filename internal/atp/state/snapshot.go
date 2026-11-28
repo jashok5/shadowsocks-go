@@ -1,6 +1,7 @@
 package state
 
 import (
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -23,6 +24,8 @@ type NodeInfo struct {
 }
 
 type Snapshot struct {
+	// AuthVersions change when credentials change, including delete/re-add.
+	AuthVersions map[int32]uint64
 	Node         NodeInfo
 	UsersByID    map[int32]UserPolicy
 	UsersByToken map[string][]UserPolicy
@@ -31,7 +34,9 @@ type Snapshot struct {
 }
 
 type Store struct {
-	v atomic.Value
+	v           atomic.Value
+	mu          sync.Mutex
+	authVersion uint64
 }
 
 func NewStore() *Store {
@@ -45,6 +50,8 @@ func (s *Store) Load() Snapshot {
 }
 
 func (s *Store) Update(next Snapshot) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if next.UsersByID == nil {
 		next.UsersByID = map[int32]UserPolicy{}
 	}
@@ -56,6 +63,17 @@ func (s *Store) Update(next Snapshot) {
 	}
 	if next.UpdatedAt.IsZero() {
 		next.UpdatedAt = time.Now()
+	}
+	previous := s.Load()
+	next.AuthVersions = make(map[int32]uint64, len(next.UsersByID))
+	for id, user := range next.UsersByID {
+		old, exists := previous.UsersByID[id]
+		version := previous.AuthVersions[id]
+		if !exists || version == 0 || old.Password != user.Password || old.Token != user.Token || previous.Node.Server != next.Node.Server {
+			s.authVersion++
+			version = s.authVersion
+		}
+		next.AuthVersions[id] = version
 	}
 	s.v.Store(next)
 }

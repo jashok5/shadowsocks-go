@@ -57,26 +57,47 @@ type tcpConn struct {
 }
 
 func (c *tcpConn) ReadFrame(ctx context.Context) (*protocol.Frame, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if c.camouflageDone {
 		return nil, io.EOF
 	}
-	if err := applyConnDeadline(ctx, c.conn); err != nil {
+	done, err := setIODeadline(ctx, c.conn.SetReadDeadline)
+	if err != nil {
 		return nil, err
+	}
+	defer done()
+	if tlsConn, ok := c.conn.(*tls.Conn); ok {
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
+			return nil, err
+		}
 	}
 	if err := c.ensureATPOrCamouflage(); err != nil {
 		return nil, err
 	}
 	if c.reader != nil {
-		return protocol.ReadFrame(c.reader)
+		return readFrame(c.reader)
 	}
-	return protocol.ReadFrame(c.conn)
+	return readFrame(c.conn)
 }
 
 func (c *tcpConn) WriteFrame(ctx context.Context, f *protocol.Frame) error {
-	if err := applyConnDeadline(ctx, c.conn); err != nil {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	done, err := setIODeadline(ctx, c.conn.SetWriteDeadline)
+	if err != nil {
 		return err
 	}
-	return protocol.WriteFrame(c.conn, f)
+	defer done()
+	if err := protocol.WriteFrame(c.conn, f); err != nil {
+		_ = c.Close() // A partial frame cannot safely be followed by another frame.
+		return err
+	}
+	return nil
 }
 
 func (c *tcpConn) Close() error { return c.conn.Close() }
@@ -121,10 +142,16 @@ func (l *tcpListener) Accept(ctx context.Context) (Conn, error) {
 		conn net.Conn
 		err  error
 	}
-	ch := make(chan acceptResult, 1)
+	ch := make(chan acceptResult)
 	go func() {
 		c, err := l.ln.Accept()
-		ch <- acceptResult{conn: c, err: err}
+		select {
+		case ch <- acceptResult{conn: c, err: err}:
+		case <-ctx.Done():
+			if c != nil {
+				_ = c.Close()
+			}
+		}
 	}()
 	select {
 	case <-ctx.Done():
@@ -150,23 +177,39 @@ type quicConn struct {
 }
 
 func (c *quicConn) ReadFrame(ctx context.Context) (*protocol.Frame, error) {
-	if err := applyStreamDeadline(ctx, c.stream); err != nil {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	done, err := setIODeadline(ctx, c.stream.SetReadDeadline)
+	if err != nil {
 		return nil, err
 	}
+	defer done()
 	if err := c.ensureATPOrCamouflage(); err != nil {
 		return nil, err
 	}
 	if c.reader != nil {
-		return protocol.ReadFrame(c.reader)
+		return readFrame(c.reader)
 	}
-	return protocol.ReadFrame(c.stream)
+	return readFrame(c.stream)
 }
 
 func (c *quicConn) WriteFrame(ctx context.Context, f *protocol.Frame) error {
-	if err := applyStreamDeadline(ctx, c.stream); err != nil {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	done, err := setIODeadline(ctx, c.stream.SetWriteDeadline)
+	if err != nil {
 		return err
 	}
-	return protocol.WriteFrame(c.stream, f)
+	defer done()
+	if err := protocol.WriteFrame(c.stream, f); err != nil {
+		_ = c.Close()
+		return err
+	}
+	return nil
 }
 
 func (c *quicConn) Close() error {
@@ -189,7 +232,10 @@ func (c *quicConn) NegotiatedALPN() string {
 func (c *quicConn) Network() string { return "quic" }
 
 type quicListener struct {
-	ln *quic.Listener
+	ln         *quic.Listener
+	packetConn net.PacketConn
+	closeOnce  sync.Once
+	closeErr   error
 }
 
 func ListenQUIC(addr string, tlsCfg *tls.Config) (Listener, error) {
@@ -206,7 +252,7 @@ func ListenQUIC(addr string, tlsCfg *tls.Config) (Listener, error) {
 		_ = packetConn.Close()
 		return nil, err
 	}
-	return &quicListener{ln: ln}, nil
+	return &quicListener{ln: ln, packetConn: packetConn}, nil
 }
 
 func DialQUIC(ctx context.Context, addr string, tlsCfg *tls.Config) (Conn, error) {
@@ -247,7 +293,12 @@ func (l *quicListener) Accept(ctx context.Context) (Conn, error) {
 	}
 }
 
-func (l *quicListener) Close() error { return l.ln.Close() }
+func (l *quicListener) Close() error {
+	l.closeOnce.Do(func() {
+		l.closeErr = errors.Join(l.ln.Close(), l.packetConn.Close())
+	})
+	return l.closeErr
+}
 
 func (l *quicListener) Addr() string { return l.ln.Addr().String() }
 
@@ -339,9 +390,6 @@ func negotiatedALPN(conn net.Conn) string {
 		return ""
 	}
 	if tlsConn, ok := conn.(*tls.Conn); ok {
-		if err := tlsConn.Handshake(); err != nil {
-			return ""
-		}
 		state := tlsConn.ConnectionState()
 		return state.NegotiatedProtocol
 	}
@@ -516,33 +564,49 @@ func (l *singleConnListener) Addr() net.Addr {
 	return &net.TCPAddr{}
 }
 
-func applyConnDeadline(ctx context.Context, conn net.Conn) error {
-	if ctx == nil {
-		return conn.SetDeadline(time.Time{})
+// Only touch one direction: a concurrent write must not clear an idle read timeout.
+// Join the cancellation callback before resetting so it cannot affect the next IO.
+func setIODeadline(ctx context.Context, set func(time.Time) error) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	if d, ok := ctx.Deadline(); ok {
-		return conn.SetDeadline(d)
+	deadline, _ := ctx.Deadline()
+	if err := set(deadline); err != nil {
+		return nil, err
 	}
-	return conn.SetDeadline(time.Time{})
+	finished := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		_ = set(time.Now())
+		close(finished)
+	})
+	return func() {
+		if !stop() {
+			<-finished
+		}
+		_ = set(time.Time{})
+	}, nil
 }
 
-func applyStreamDeadline(ctx context.Context, s *quic.Stream) error {
-	if ctx == nil {
-		if err := s.SetReadDeadline(time.Time{}); err != nil {
-			return err
-		}
-		return s.SetWriteDeadline(time.Time{})
+type frameReader struct {
+	io.Reader
+	n int
+}
+
+func (r *frameReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	r.n += n
+	return n, err
+}
+
+func readFrame(r io.Reader) (*protocol.Frame, error) {
+	counted := &frameReader{Reader: r}
+	f, err := protocol.ReadFrame(counted)
+	if err != nil && counted.n > 0 {
+		// Retrying after a partial header/payload would interpret its tail as a header.
+		// Do not expose this as an idle timeout, which the session may retry.
+		return nil, fmt.Errorf("incomplete ATP frame (%d bytes): %v", counted.n, err)
 	}
-	if d, ok := ctx.Deadline(); ok {
-		if err := s.SetReadDeadline(d); err != nil {
-			return err
-		}
-		return s.SetWriteDeadline(d)
-	}
-	if err := s.SetReadDeadline(time.Time{}); err != nil {
-		return err
-	}
-	return s.SetWriteDeadline(time.Time{})
+	return f, err
 }
 
 func Dial(ctx context.Context, network, addr string, tlsCfg *tls.Config) (Conn, error) {

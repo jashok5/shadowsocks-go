@@ -65,8 +65,9 @@ type Config struct {
 }
 
 type resumeUserEntry struct {
-	user      state.UserPolicy
-	expiresAt time.Time
+	user        state.UserPolicy
+	authVersion uint64
+	expiresAt   time.Time
 }
 
 type UsageReporter interface {
@@ -86,11 +87,13 @@ type Server struct {
 	resumeMu   sync.Mutex
 	resumeUser map[uint64]resumeUserEntry
 
-	listeners []transport.Listener
-	closed    atomic.Bool
+	listeners  []transport.Listener
+	listenerMu sync.Mutex
+	closed     atomic.Bool
 
 	sessionMu    sync.Mutex
 	userSessions map[int32]map[uint64]sessionControl
+	connections  map[transport.Conn]struct{}
 }
 
 type sessionControl struct {
@@ -137,6 +140,9 @@ func New(cfg Config, logger *zap.Logger, store *state.Store) (*Server, error) {
 }
 
 func (s *Server) Start(ctx context.Context) error {
+	stop := context.AfterFunc(ctx, func() { _ = s.Close() })
+	defer stop()
+	defer s.Close()
 	addr := net.JoinHostPort(s.cfg.Listen, strconv.Itoa(s.cfg.Port))
 	networks := make([]string, 0, 2)
 	if strings.EqualFold(strings.TrimSpace(s.cfg.Transport), "quic") {
@@ -150,12 +156,22 @@ func (s *Server) Start(ctx context.Context) error {
 			_ = s.closeListeners()
 			return err
 		}
+		s.listenerMu.Lock()
+		if s.closed.Load() {
+			s.listenerMu.Unlock()
+			_ = ln.Close()
+			return nil
+		}
 		s.listeners = append(s.listeners, ln)
+		s.listenerMu.Unlock()
 		s.logger.Info("atp proxy listener started", zap.String("addr", ln.Addr()), zap.String("transport", network))
 	}
 
-	errCh := make(chan error, len(s.listeners))
-	for _, ln := range s.listeners {
+	s.listenerMu.Lock()
+	listeners := append([]transport.Listener(nil), s.listeners...)
+	s.listenerMu.Unlock()
+	errCh := make(chan error, len(listeners))
+	for _, ln := range listeners {
 		listener := ln
 		go func() {
 			for {
@@ -181,7 +197,11 @@ func (s *Server) Start(ctx context.Context) error {
 					errCh <- acceptErr
 					return
 				}
-				go s.serveConn(ctx, conn)
+				if s.trackConn(conn) {
+					go s.serveConn(ctx, conn)
+				} else {
+					_ = conn.Close()
+				}
 			}
 		}()
 	}
@@ -197,16 +217,41 @@ func (s *Server) Start(ctx context.Context) error {
 
 func (s *Server) Close() error {
 	s.closed.Store(true)
-	return s.closeListeners()
+	err := s.closeListeners()
+	s.sessionMu.Lock()
+	connections := make([]transport.Conn, 0, len(s.connections))
+	for conn := range s.connections {
+		connections = append(connections, conn)
+	}
+	s.sessionMu.Unlock()
+	for _, conn := range connections {
+		_ = conn.Close()
+	}
+	return err
+}
+
+func (s *Server) trackConn(conn transport.Conn) bool {
+	s.sessionMu.Lock()
+	defer s.sessionMu.Unlock()
+	if s.closed.Load() {
+		return false
+	}
+	if s.connections == nil {
+		s.connections = make(map[transport.Conn]struct{})
+	}
+	s.connections[conn] = struct{}{}
+	return true
 }
 
 func (s *Server) closeListeners() error {
+	s.listenerMu.Lock()
+	defer s.listenerMu.Unlock()
 	var closeErr error
 	for _, ln := range s.listeners {
 		if ln == nil {
 			continue
 		}
-		if err := ln.Close(); err != nil && closeErr == nil {
+		if err := ln.Close(); err != nil && !errors.Is(err, net.ErrClosed) && closeErr == nil {
 			closeErr = err
 		}
 	}
@@ -218,6 +263,16 @@ func (s *Server) KickUsers(userIDs []int32) int {
 	if len(userIDs) == 0 {
 		return 0
 	}
+	s.resumeMu.Lock()
+	for sid, entry := range s.resumeUser {
+		for _, uid := range userIDs {
+			if entry.user.UserID == uid {
+				delete(s.resumeUser, sid)
+				break
+			}
+		}
+	}
+	s.resumeMu.Unlock()
 	controls := make([]sessionControl, 0, len(userIDs))
 	s.sessionMu.Lock()
 	for _, uid := range userIDs {
@@ -274,15 +329,19 @@ func (s *Server) unregisterSession(userID int32, sessionID uint64) {
 
 func (s *Server) serveConn(parent context.Context, conn transport.Conn) {
 	defer conn.Close()
-	alpn := conn.NegotiatedALPN()
-	if alpn == "" {
-		alpn = "unknown"
-	}
+	defer func() {
+		s.sessionMu.Lock()
+		delete(s.connections, conn)
+		s.sessionMu.Unlock()
+	}()
+	stopClose := context.AfterFunc(parent, func() { _ = conn.Close() })
+	defer stopClose()
 
 	hCtx, cancel := context.WithTimeout(parent, s.cfg.HandshakeTimeout)
 	defer cancel()
 
 	sessionID, user, err := s.serverHandshake(hCtx, conn)
+	alpn := conn.NegotiatedALPN()
 	if err != nil {
 		s.logger.Warn("handshake failed", zap.Error(err), zap.String("remote", conn.RemoteAddr()), zap.String("local", conn.LocalAddr()), zap.String("alpn", alpn), zap.String("transport", conn.Network()))
 		return
@@ -330,7 +389,8 @@ func (s *Server) serveConn(parent context.Context, conn transport.Conn) {
 		frame, readErr := conn.ReadFrame(rCtx)
 		cancelRead()
 		if readErr != nil {
-			if errors.Is(readErr, context.DeadlineExceeded) {
+			var netErr net.Error
+			if sessionCtx.Err() == nil && (errors.Is(readErr, context.DeadlineExceeded) || (errors.As(readErr, &netErr) && netErr.Timeout())) {
 				if !awaitingPong {
 					nonce := make([]byte, 8)
 					if _, err := rand.Read(nonce); err == nil {
@@ -348,6 +408,10 @@ func (s *Server) serveConn(parent context.Context, conn transport.Conn) {
 			}
 			return
 		}
+		if frame.Header.SessionID != sessionID {
+			_ = w.writeError(frame.Header.Seq, atperr.CodeInvalidFrame, "session mismatch")
+			return
+		}
 		if awaitingPong {
 			if frame.Header.Type == protocol.TypePing && bytes.Equal(frame.Payload, pingNonce) {
 				awaitingPong = false
@@ -357,24 +421,27 @@ func (s *Server) serveConn(parent context.Context, conn transport.Conn) {
 			awaitingPong = false
 			pingNonce = nil
 		}
-		if frame.Header.SessionID != sessionID {
-			_ = w.writeError(frame.Header.Seq, atperr.CodeInvalidFrame, "session mismatch")
-			return
-		}
-
 		switch frame.Header.Type {
 		case protocol.TypeOpenStream:
+			if frame.Header.StreamID == 0 {
+				_ = w.writeError(frame.Header.Seq, atperr.CodeInvalidFrame, "zero stream id")
+				return
+			}
 			mu.Lock()
 			openStreams := len(bridges)
+			_, duplicate := bridges[frame.Header.StreamID]
 			mu.Unlock()
+			if duplicate {
+				continue
+			}
 			if openStreams >= s.cfg.MaxOpenStreams {
-				_ = w.writeError(frame.Header.Seq, atperr.CodeFlowControl, "too many open streams")
+				_ = w.rejectStream(frame.Header.StreamID)
 				continue
 			}
 			req, decodeErr := protocol.DecodeOpenStreamPayload(frame.Payload)
 			if decodeErr != nil {
-				_ = w.writeError(frame.Header.Seq, atperr.CodeInvalidFrame, decodeErr.Error())
-				return
+				_ = w.rejectStream(frame.Header.StreamID)
+				continue
 			}
 			if s.cfg.AuditEngine != nil {
 				protoName := "tcp"
@@ -393,7 +460,7 @@ func (s *Server) serveConn(parent context.Context, conn transport.Conn) {
 						}
 					}
 					if s.cfg.EnableAuditBlock {
-						_ = w.writeError(frame.Header.Seq, atperr.CodeBadRequest, "blocked by detect rules")
+						_ = w.rejectStream(frame.Header.StreamID)
 						continue
 					}
 				}
@@ -401,9 +468,9 @@ func (s *Server) serveConn(parent context.Context, conn transport.Conn) {
 			var bridge streamBridge
 			switch req.Network {
 			case protocol.NetworkTCP:
-				target, dialErr := net.DialTimeout("tcp", net.JoinHostPort(req.Host, strconv.Itoa(int(req.Port))), 10*time.Second)
+				target, dialErr := (&net.Dialer{Timeout: 10 * time.Second}).DialContext(sessionCtx, "tcp", net.JoinHostPort(req.Host, strconv.Itoa(int(req.Port))))
 				if dialErr != nil {
-					_ = w.writeError(frame.Header.Seq, atperr.CodeInternal, "dial target failed")
+					_ = w.rejectStream(frame.Header.StreamID)
 					continue
 				}
 				bridge = newTCPBridge(frame.Header.StreamID, user.UserID, target, w, s.logger, s.cfg.Reporter, s.cfg.Limiter)
@@ -411,13 +478,13 @@ func (s *Server) serveConn(parent context.Context, conn transport.Conn) {
 			case protocol.NetworkUDP:
 				udpBridge, bridgeErr := newUDPBridge(frame.Header.StreamID, user.UserID, req.Host, req.Port, w, s.logger, s.cfg.Reporter, s.cfg.Limiter)
 				if bridgeErr != nil {
-					_ = w.writeError(frame.Header.Seq, atperr.CodeInternal, "dial udp target failed")
+					_ = w.rejectStream(frame.Header.StreamID)
 					continue
 				}
 				bridge = udpBridge
 				go udpBridge.copyToClient()
 			default:
-				_ = w.writeError(frame.Header.Seq, atperr.CodeBadRequest, "unsupported network")
+				_ = w.rejectStream(frame.Header.StreamID)
 				continue
 			}
 			mu.Lock()
@@ -438,6 +505,7 @@ func (s *Server) serveConn(parent context.Context, conn transport.Conn) {
 					mu.Lock()
 					delete(bridges, frame.Header.StreamID)
 					mu.Unlock()
+					_ = w.rejectStream(frame.Header.StreamID)
 					continue
 				}
 				lcancel()
@@ -447,6 +515,7 @@ func (s *Server) serveConn(parent context.Context, conn transport.Conn) {
 				mu.Lock()
 				delete(bridges, frame.Header.StreamID)
 				mu.Unlock()
+				_ = w.rejectStream(frame.Header.StreamID)
 				continue
 			}
 			if s.cfg.Reporter != nil {
@@ -496,6 +565,7 @@ func (s *Server) serverHandshake(ctx context.Context, conn transport.Conn) (uint
 		sid  uint64
 		user state.UserPolicy
 	)
+	authSnapshot := s.store.Load()
 	if raw := helloMap[tlvResumeReq]; len(raw) > 0 {
 		s.logResumeEvent("attempt", binding, 0, "")
 		resumedSID, resumeErr := s.recovery.Consume(string(raw), binding)
@@ -536,7 +606,7 @@ func (s *Server) serverHandshake(ctx context.Context, conn transport.Conn) (uint
 	if err != nil {
 		return 0, state.UserPolicy{}, err
 	}
-	if err = (&sessionWriter{conn: conn, sessionID: sid}).write(0, protocol.TypeHello, helloPayload); err != nil {
+	if err = (&sessionWriter{conn: conn, sessionID: sid, ctx: ctx}).write(0, protocol.TypeHello, helloPayload); err != nil {
 		return 0, state.UserPolicy{}, err
 	}
 
@@ -587,6 +657,7 @@ func (s *Server) serverHandshake(ctx context.Context, conn transport.Conn) (uint
 			return 0, state.UserPolicy{}, fmt.Errorf("ambiguous auth password")
 		}
 		user = users[0]
+		authSnapshot = snap
 	}
 
 	ticket, err := s.recovery.Issue(sid, binding)
@@ -601,10 +672,10 @@ func (s *Server) serverHandshake(ctx context.Context, conn transport.Conn) (uint
 	if err != nil {
 		return 0, state.UserPolicy{}, err
 	}
-	if err = (&sessionWriter{conn: conn, sessionID: sid}).write(0, protocol.TypeAuth, statusPayload); err != nil {
+	if err = (&sessionWriter{conn: conn, sessionID: sid, ctx: ctx}).write(0, protocol.TypeAuth, statusPayload); err != nil {
 		return 0, state.UserPolicy{}, err
 	}
-	s.rememberResumeUser(sid, user)
+	s.rememberResumeUserVersion(sid, user, authSnapshot.AuthVersions[user.UserID])
 	s.logResumeEvent("issued", binding, sid, "")
 	return sid, user, nil
 }
@@ -676,6 +747,10 @@ func coverModeByTransport(transport string) string {
 }
 
 func (s *Server) rememberResumeUser(sessionID uint64, user state.UserPolicy) {
+	s.rememberResumeUserVersion(sessionID, user, s.store.Load().AuthVersions[user.UserID])
+}
+
+func (s *Server) rememberResumeUserVersion(sessionID uint64, user state.UserPolicy, version uint64) {
 	if sessionID == 0 || user.UserID <= 0 {
 		return
 	}
@@ -686,7 +761,7 @@ func (s *Server) rememberResumeUser(sessionID uint64, user state.UserPolicy) {
 			delete(s.resumeUser, sid)
 		}
 	}
-	s.resumeUser[sessionID] = resumeUserEntry{user: user, expiresAt: now.Add(s.resumeTTL)}
+	s.resumeUser[sessionID] = resumeUserEntry{user: user, authVersion: version, expiresAt: now.Add(s.resumeTTL)}
 	s.resumeMu.Unlock()
 }
 
@@ -705,14 +780,28 @@ func (s *Server) loadResumeUser(sessionID uint64) (state.UserPolicy, bool) {
 		delete(s.resumeUser, sessionID)
 		return state.UserPolicy{}, false
 	}
-	return entry.user, true
+	snap := s.store.Load()
+	user, exists := snap.UsersByID[entry.user.UserID]
+	users := snap.UsersByPwd[user.Password]
+	if !exists || entry.authVersion == 0 || entry.authVersion != snap.AuthVersions[user.UserID] || len(users) != 1 || users[0].UserID != user.UserID || extractNodeToken(snap.Node.Server) == "" {
+		delete(s.resumeUser, sessionID)
+		return state.UserPolicy{}, false
+	}
+	return user, true
 }
 
 type sessionWriter struct {
+	ctx       context.Context
 	mu        sync.Mutex
 	conn      transport.Conn
 	sessionID uint64
 	seq       atomic.Uint32
+}
+
+// CLOSE_STREAM is understood by existing V1 clients. A TypeError, even with a
+// nonzero StreamID, closes the entire session in deployed sing-box clients.
+func (w *sessionWriter) rejectStream(streamID uint32) error {
+	return w.write(streamID, protocol.TypeCloseStream, nil)
 }
 
 func (w *sessionWriter) write(streamID uint32, frameType uint8, payload []byte) error {
@@ -729,7 +818,11 @@ func (w *sessionWriter) write(streamID uint32, frameType uint8, payload []byte) 
 		},
 		Payload: payload,
 	}
-	return w.conn.WriteFrame(context.Background(), frame)
+	ctx := w.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return w.conn.WriteFrame(ctx, frame)
 }
 
 func (w *sessionWriter) writeError(seq uint32, code atperr.Code, reason string) error {
