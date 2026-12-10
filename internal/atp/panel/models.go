@@ -34,8 +34,9 @@ type UserInfo struct {
 }
 
 type NodeStatusRequest struct {
-	Load   string `json:"load"`
-	Uptime string `json:"uptime"`
+	CPUPercent *float64 `json:"cpu_percent,omitempty"`
+	Load       string   `json:"load"`
+	Uptime     string   `json:"uptime"`
 }
 
 type TrafficRecord struct {

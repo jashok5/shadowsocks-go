@@ -118,9 +118,12 @@ func (c *Client) PostUserTraffic(ctx context.Context, data []model.UserTraffic) 
 	return c.post(ctx, "users/traffic", params, body)
 }
 
-func (c *Client) PostNodeInfo(ctx context.Context, uptime string, load string) error {
+func (c *Client) PostNodeInfo(ctx context.Context, uptime string, load string, cpuPercent ...*float64) error {
 	nodeID := c.getNodeID()
 	body := map[string]any{"uptime": uptime, "load": load}
+	if len(cpuPercent) > 0 && cpuPercent[0] != nil {
+		body["cpu_percent"] = *cpuPercent[0]
+	}
 	params := map[string]string{"node_id": strconv.Itoa(nodeID)}
 	uri := "nodes/" + strconv.Itoa(nodeID) + "/info"
 	return c.post(ctx, uri, params, body)

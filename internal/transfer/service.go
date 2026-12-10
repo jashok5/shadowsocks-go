@@ -16,6 +16,7 @@ import (
 	"github.com/jashok5/shadowsocks-go/internal/api"
 	"github.com/jashok5/shadowsocks-go/internal/autoblock"
 	"github.com/jashok5/shadowsocks-go/internal/config"
+	"github.com/jashok5/shadowsocks-go/internal/hoststats"
 	"github.com/jashok5/shadowsocks-go/internal/logger"
 	"github.com/jashok5/shadowsocks-go/internal/model"
 	"github.com/jashok5/shadowsocks-go/internal/runtime"
@@ -26,6 +27,7 @@ import (
 )
 
 type Service struct {
+	cpu           hoststats.Sampler
 	cfg           config.Config
 	configPath    string
 	log           *zap.Logger
@@ -244,7 +246,7 @@ func (s *Service) syncOnce(ctx context.Context) error {
 	if err := s.pushTraffic(ctx, snap.Transfer, snap.UserTransfer, snap.PortUser); err != nil {
 		s.log.Warn("push users traffic failed", logger.Err(err))
 	}
-	if err := s.api.PostNodeInfo(ctx, s.uptimeText(), s.loadText()); err != nil {
+	if err := s.api.PostNodeInfo(ctx, s.uptimeText(), s.loadText(), s.cpu.CPUPercent()); err != nil {
 		s.log.Warn("push node info failed", logger.Err(err))
 	}
 	aliveData := snap.OnlineIP

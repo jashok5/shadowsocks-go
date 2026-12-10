@@ -71,7 +71,7 @@ tasks:
     cmds:
       - bun run --cwd panel build
       - mkdir -p {{.OUT_DIR}}
-      - CGO_ENABLED=0 gox -os="{{.GOX_OSES}}" -arch="{{.GOX_ARCHES}}" -tags panel_embed -ldflags "{{.LDFLAGS}}" -output "{{.GOX_OUT}}" .
+      - CGO_ENABLED=0 gox -os="{{.GOX_OSES}}" -arch="{{.GOX_ARCHES}}" -tags panel_embed -trimpath -ldflags "{{.LDFLAGS}}" -output "{{.GOX_OUT}}" .
       - |
         for file in {{.OUT_DIR}}/{{.APP_NAME}}_*; do
           if [ ! -f "$file" ]; then

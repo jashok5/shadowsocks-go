@@ -19,6 +19,7 @@ import (
 	"github.com/jashok5/shadowsocks-go/internal/atp/reporter"
 	"github.com/jashok5/shadowsocks-go/internal/atp/state"
 	"github.com/jashok5/shadowsocks-go/internal/atp/transport"
+	"github.com/jashok5/shadowsocks-go/internal/hoststats"
 
 	"go.uber.org/zap"
 )
@@ -230,6 +231,8 @@ func (a *App) refreshDetectRulesLoop(ctx context.Context) {
 }
 
 func (a *App) reportNodeStatusLoop(ctx context.Context) {
+	var cpu hoststats.Sampler
+	cpu.CPUPercent() // Establish the baseline before the first reporting interval.
 	ticker := time.NewTicker(a.cfg.Panel.ReportEvery.NodeStatus)
 	defer ticker.Stop()
 	for {
@@ -238,7 +241,7 @@ func (a *App) reportNodeStatusLoop(ctx context.Context) {
 			return
 		case <-ticker.C:
 			uptime := strconv.FormatInt(int64(time.Since(a.startAt).Seconds()), 10)
-			err := a.panel.PostNodeStatus(ctx, a.cfg.Server.NodeID, panel.NodeStatusRequest{Load: "0 0 0", Uptime: uptime})
+			err := a.panel.PostNodeStatus(ctx, a.cfg.Server.NodeID, panel.NodeStatusRequest{Load: "0 0 0", Uptime: uptime, CPUPercent: cpu.CPUPercent()})
 			if err != nil {
 				a.logger.Warn("report node status failed", zap.Error(err))
 			}
