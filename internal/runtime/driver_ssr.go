@@ -1027,9 +1027,7 @@ func (d *SSRDriver) CacheStats() []SSRPortCacheStat {
 			assocSnap = inst.udpAssoc.Snapshot()
 		}
 		userOnlineCount := make(map[int]int)
-		for uid, cnt := range portUserOnline[port] {
-			userOnlineCount[uid] = cnt
-		}
+		maps.Copy(userOnlineCount, portUserOnline[port])
 		inst.resolveMu.Lock()
 		snap := SessionCacheSnapshot{}
 		if inst.resolvedAddrTTL != nil {

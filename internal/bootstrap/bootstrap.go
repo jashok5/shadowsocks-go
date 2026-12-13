@@ -73,10 +73,7 @@ func ResolveReconcileWorkers(configured int) int {
 	if configured > 0 {
 		return configured
 	}
-	v := max(goRuntime.GOMAXPROCS(0)*2, 4)
-	if v > 64 {
-		v = 64
-	}
+	v := min(max(goRuntime.GOMAXPROCS(0)*2, 4), 64)
 	return v
 }
 

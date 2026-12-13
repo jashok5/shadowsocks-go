@@ -57,11 +57,11 @@ type ssPortRuntime struct {
 	limitDown   *rate.Limiter
 	firstDetect bool
 
-	upload    int64
-	download  int64
-	activeTCP int64
-	tcpDrop   int64
-	udpDrop   int64
+	upload    atomic.Int64
+	download  atomic.Int64
+	activeTCP atomic.Int64
+	tcpDrop   atomic.Int64
+	udpDrop   atomic.Int64
 
 	onlineMu sync.RWMutex
 	onlineIP map[string]struct{}
@@ -204,8 +204,8 @@ func (d *SSDriver) Snapshot(_ context.Context) (DriverSnapshot, error) {
 	}
 
 	for port, rt := range d.ports {
-		up := atomic.LoadInt64(&rt.upload)
-		down := atomic.LoadInt64(&rt.download)
+		up := rt.upload.Load()
+		down := rt.download.Load()
 		out.Transfer[port] = model.PortTransfer{Upload: up, Download: down}
 
 		rt.onlineMu.Lock()
@@ -255,8 +255,8 @@ func (d *SSDriver) AddTraffic(port int, upload, download int64) {
 	if !ok {
 		return
 	}
-	atomic.AddInt64(&rt.upload, upload)
-	atomic.AddInt64(&rt.download, download)
+	rt.upload.Add(upload)
+	rt.download.Add(download)
 }
 
 func (d *SSDriver) AddOnlineIP(port int, ip string) {
@@ -396,13 +396,13 @@ func (d *SSDriver) serveTCP(rt *ssPortRuntime) {
 			rt.addActiveConn(c)
 			defer rt.removeActiveConn(c)
 			if !acquireToken(rt.ctx, rt.tcpSem) {
-				atomic.AddInt64(&rt.tcpDrop, 1)
+				rt.tcpDrop.Add(1)
 				_ = c.Close()
 				return
 			}
 			defer releaseToken(rt.tcpSem)
-			atomic.AddInt64(&rt.activeTCP, 1)
-			defer atomic.AddInt64(&rt.activeTCP, -1)
+			rt.activeTCP.Add(1)
+			defer rt.activeTCP.Add(-1)
 			defer rt.wg.Done()
 			defer c.Close()
 			if addr, ok := c.RemoteAddr().(*net.TCPAddr); ok {
@@ -483,7 +483,7 @@ func (d *SSDriver) serveUDP(rt *ssPortRuntime) {
 		}
 
 		if !acquireToken(rt.ctx, rt.udpSem) {
-			atomic.AddInt64(&rt.udpDrop, 1)
+			rt.udpDrop.Add(1)
 			continue
 		}
 		pkt := acquireUDPPacketBuf(n)
@@ -816,9 +816,9 @@ func (d *SSDriver) Stats() []PortRuntimeStat {
 
 		out = append(out, PortRuntimeStat{
 			Port:            port,
-			ActiveTCP:       atomic.LoadInt64(&rt.activeTCP),
-			TCPDrop:         atomic.LoadInt64(&rt.tcpDrop),
-			UDPDrop:         atomic.LoadInt64(&rt.udpDrop),
+			ActiveTCP:       rt.activeTCP.Load(),
+			TCPDrop:         rt.tcpDrop.Load(),
+			UDPDrop:         rt.udpDrop.Load(),
 			UDPAssocRunner:  rt.udpRunnerStats.Snapshot(),
 			UDPAssocAlerts:  rt.udpRunnerStats.AlertSnapshot(int64(d.errorDeltaWarn)),
 			UDPSessionCache: sessSnap,

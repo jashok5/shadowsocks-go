@@ -133,10 +133,7 @@ func (d *ATPDriver) ApplyATP(ctx context.Context, cfg ATPConfig) error {
 	prevTransport := d.transport
 	prevSNI := d.tlsSNI
 
-	d.minRestartGap = cfg.RestartDebounce
-	if d.minRestartGap < 0 {
-		d.minRestartGap = 0
-	}
+	d.minRestartGap = max(cfg.RestartDebounce, 0)
 	if d.limiter == nil {
 		d.limiter = atpLimiter.NewManager()
 	}
@@ -145,10 +142,7 @@ func (d *ATPDriver) ApplyATP(ctx context.Context, cfg ATPConfig) error {
 	d.updateStoreLocked(cfg)
 	d.lastApplyAt = time.Now()
 	if cfg.ReportAliveInterval > 0 {
-		ttl := cfg.ReportAliveInterval * 3
-		if ttl < time.Minute {
-			ttl = time.Minute
-		}
+		ttl := max(cfg.ReportAliveInterval*3, time.Minute)
 		d.onlineTTL = ttl
 	}
 

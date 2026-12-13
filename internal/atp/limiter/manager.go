@@ -112,10 +112,7 @@ func newLimiterFromMbps(mbps float64) *rate.Limiter {
 	if bps <= 0 || math.IsNaN(bps) || math.IsInf(bps, 0) {
 		return nil
 	}
-	burst := int(bps)
-	if burst < 4096 {
-		burst = 4096
-	}
+	burst := max(int(bps), 4096)
 	if burst > 8*1024*1024 {
 		burst = 8 * 1024 * 1024
 	}

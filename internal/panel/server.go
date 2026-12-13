@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	goRuntime "runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -839,21 +840,11 @@ func normalizeOrigins(origins []string) []string {
 }
 
 func containsOrigin(origins []string, value string) bool {
-	for _, v := range origins {
-		if v == value {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(origins, value)
 }
 
 func allowAllOrigins(origins []string) bool {
-	for _, v := range origins {
-		if v == "*" {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(origins, "*")
 }
 
 func secureEqual(a, b string) bool {

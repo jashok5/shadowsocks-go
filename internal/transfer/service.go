@@ -40,7 +40,7 @@ type Service struct {
 	abCancel      context.CancelFunc
 	abDone        chan struct{}
 	lastTraffic   map[int]model.PortTransfer
-	failCount     int64
+	failCount     atomic.Int64
 	configModTime time.Time
 }
 
@@ -100,7 +100,7 @@ func (s *Service) Run(ctx context.Context) error {
 			wait := s.failureWait()
 			s.log.Warn("sync failed, continue with fixed update interval", zap.Duration("suggested_backoff", wait), zap.Duration("next_sync_in", s.cfg.Sync.UpdateInterval))
 		} else {
-			atomic.StoreInt64(&s.failCount, 0)
+			s.failCount.Store(0)
 		}
 
 		if err := s.checkUpdateIfNeeded(ctx); err != nil {
@@ -170,17 +170,7 @@ func (s *Service) syncOnce(ctx context.Context) error {
 	if filteredBySwitch > 0 {
 		s.log.Info("switchrule filtered users", zap.Int("before", len(usersInput)), zap.Int("after", len(users)), zap.Int("filtered", filteredBySwitch), zap.String("mode", s.cfg.RT.SwitchRule.Mode))
 	}
-	if s.cfg.Node.GetPortOffsetByNodeName {
-		nodes, nodesErr := s.api.GetNodes(ctx)
-		if nodesErr != nil {
-			s.log.Warn("pull nodes for port offset by node name failed", logger.Err(nodesErr))
-		} else if offset, nodeName, ok := resolvePortOffsetByNodeName(nodes, s.cfg.Node.ID); ok {
-			if offset != nodeInfo.PortOffset {
-				s.log.Info("port offset resolved from node name", zap.Int("node_id", s.cfg.Node.ID), zap.String("node_name", nodeName), zap.Int("old", nodeInfo.PortOffset), zap.Int("new", offset))
-			}
-			nodeInfo.PortOffset = offset
-		}
-	}
+	// port_offset from node info is the single source of truth for all clients.
 	s.log.Debug("sync phase done", zap.String("phase", "pull_remote"), zap.Duration("cost", time.Since(phase)))
 
 	phase = time.Now()
@@ -387,7 +377,7 @@ func parseNodeName(node map[string]any) string {
 }
 
 func (s *Service) failureWait() time.Duration {
-	n := atomic.AddInt64(&s.failCount, 1)
+	n := s.failCount.Add(1)
 	base := s.cfg.Sync.FailureBaseWait
 	maxWait := s.cfg.Sync.FailureMaxWait
 	mult := math.Pow(2, float64(n-1))

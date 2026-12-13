@@ -1,5 +1,14 @@
 # Runtime Sync Behavior
 
+## Current port configuration
+
+`nodeinfo.port_offset` is now the only source of the port offset. The legacy
+`node.get_port_offset_by_node_name` setting is ignored, including when enabled
+in an existing deployment. Panel connection details, subscriptions and the
+single-port runtime all use the shared account port plus `port_offset`.
+
+The following name-based behavior documents the retired implementation.
+
 ## Port Offset Priority
 
 When `node.get_port_offset_by_node_name` is enabled:

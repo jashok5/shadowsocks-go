@@ -220,7 +220,7 @@ func isValidACMEEmail(email string) bool {
 
 func parseNodeParams(raw string) map[string]string {
 	out := map[string]string{}
-	for _, pair := range strings.Split(raw, "|") {
+	for pair := range strings.SplitSeq(raw, "|") {
 		kv := strings.SplitN(strings.TrimSpace(pair), "=", 2)
 		if len(kv) != 2 {
 			continue

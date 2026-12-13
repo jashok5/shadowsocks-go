@@ -103,8 +103,8 @@ func TestSyncOnceWithMockAPI(t *testing.T) {
 		t.Fatalf("unexpected traffic payload: %+v", trafficPosted[0])
 	}
 
-	if !drv.HasPort(10201) {
-		t.Fatalf("expected effective port with name offset 10201")
+	if !drv.HasPort(9001) {
+		t.Fatalf("expected effective port from API port_offset, ignoring node name")
 	}
 }
 

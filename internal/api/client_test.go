@@ -12,9 +12,9 @@ import (
 )
 
 func TestClientRetrySuccessAfterFailures(t *testing.T) {
-	var n int32
+	var n atomic.Int32
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		cur := atomic.AddInt32(&n, 1)
+		cur := n.Add(1)
 		if cur < 3 {
 			w.WriteHeader(http.StatusInternalServerError)
 			_, _ = w.Write([]byte("boom"))
@@ -38,15 +38,15 @@ func TestClientRetrySuccessAfterFailures(t *testing.T) {
 	if err := c.Ping(context.Background()); err != nil {
 		t.Fatalf("ping should succeed after retries: %v", err)
 	}
-	if got := atomic.LoadInt32(&n); got != 3 {
+	if got := n.Load(); got != 3 {
 		t.Fatalf("expected 3 attempts, got %d", got)
 	}
 }
 
 func TestClientNoRetryOnBadRequest(t *testing.T) {
-	var n int32
+	var n atomic.Int32
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		atomic.AddInt32(&n, 1)
+		n.Add(1)
 		w.WriteHeader(http.StatusBadRequest)
 		_, _ = w.Write([]byte("bad request"))
 	}))
@@ -66,7 +66,7 @@ func TestClientNoRetryOnBadRequest(t *testing.T) {
 	if err == nil {
 		t.Fatalf("ping should fail")
 	}
-	if got := atomic.LoadInt32(&n); got != 1 {
+	if got := n.Load(); got != 1 {
 		t.Fatalf("expected no retry on bad request, got attempts=%d", got)
 	}
 }

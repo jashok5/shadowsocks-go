@@ -28,13 +28,13 @@ func (c *cfbCompat) XORKeyStream(dst, src []byte) {
 		n := min(bs, len(src))
 		if c.decrypt {
 			cipherText := append([]byte(nil), src[:n]...)
-			for i := 0; i < n; i++ {
+			for i := range n {
 				dst[i] = src[i] ^ c.out[i]
 			}
 			copy(c.next, c.next[n:])
 			copy(c.next[bs-n:], cipherText)
 		} else {
-			for i := 0; i < n; i++ {
+			for i := range n {
 				dst[i] = src[i] ^ c.out[i]
 			}
 			copy(c.next, c.next[n:])

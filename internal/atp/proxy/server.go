@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -265,11 +266,8 @@ func (s *Server) KickUsers(userIDs []int32) int {
 	}
 	s.resumeMu.Lock()
 	for sid, entry := range s.resumeUser {
-		for _, uid := range userIDs {
-			if entry.user.UserID == uid {
-				delete(s.resumeUser, sid)
-				break
-			}
+		if slices.Contains(userIDs, entry.user.UserID) {
+			delete(s.resumeUser, sid)
 		}
 	}
 	s.resumeMu.Unlock()
@@ -1047,7 +1045,7 @@ func extractNodeToken(server string) string {
 	if len(parts) < 2 {
 		return ""
 	}
-	for _, pair := range strings.Split(parts[1], "|") {
+	for pair := range strings.SplitSeq(parts[1], "|") {
 		kv := strings.SplitN(strings.TrimSpace(pair), "=", 2)
 		if len(kv) != 2 {
 			continue
