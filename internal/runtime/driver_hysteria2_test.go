@@ -159,12 +159,15 @@ func TestHysteria2DriverTCPUDPSalamanderAndTraffic(t *testing.T) {
 			t.Fatal(err)
 		}
 		transfer := snapshot.UserTransfer[7]
-		if transfer.Upload >= int64(len(message)*2) && transfer.Download >= int64(len(message)*2) {
+		if transfer.Upload >= int64(len(message)*2) && transfer.Download >= int64(len(message)*2) && len(snapshot.UserOnlineIP[7]) > 0 {
 			return
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
 	snapshot, _ := driver.Snapshot(ctx)
+	if len(snapshot.UserOnlineIP[7]) == 0 {
+		t.Fatalf("expected authenticated Hysteria2 client IP in snapshot, got %+v", snapshot.UserOnlineIP)
+	}
 	t.Fatalf("expected TCP/UDP payload accounting, got %+v", snapshot.UserTransfer[7])
 }
 

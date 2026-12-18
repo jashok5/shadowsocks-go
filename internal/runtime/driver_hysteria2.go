@@ -225,7 +225,8 @@ func (a *hysteriaAuthenticator) Authenticate(addr net.Addr, token string, _ uint
 	}
 	sessionID := a.driver.nextSession.Add(1)
 	ctx, cancel := context.WithCancel(a.ctx)
-	session := &hysteriaSession{ctx: ctx, cancel: cancel}
+	remoteIP := addrIP(addr)
+	session := &hysteriaSession{ctx: ctx, cancel: cancel, remoteIP: remoteIP}
 	unregister, err := sessions.Register(userID, session.close)
 	if err != nil {
 		session.close()
@@ -249,7 +250,7 @@ func (a *hysteriaAuthenticator) Authenticate(addr net.Addr, token string, _ uint
 		return false, ""
 	}
 	if a.onlineIP != nil {
-		a.onlineIP(userID, addrIP(addr))
+		a.onlineIP(userID, remoteIP)
 	}
 	a.driver.sessionMu.Lock()
 	if a.driver.sessions == nil {
@@ -532,6 +533,26 @@ func (d *Hysteria2Driver) Snapshot(context.Context) (NodeProtocolSnapshot, error
 		}
 	}
 	d.trafficMu.Unlock()
+	d.sessionMu.Lock()
+	activeSessions := make(map[int][]string, len(d.sessions))
+	for userID, sessions := range d.sessions {
+		for _, session := range sessions {
+			if session.authorized() && session.remoteIP != "" {
+				activeSessions[userID] = append(activeSessions[userID], session.remoteIP)
+			}
+		}
+	}
+	d.sessionMu.Unlock()
+	if policy := d.policy.Load(); policy != nil {
+		for userID, ips := range activeSessions {
+			for _, ip := range ips {
+				if policy.OnlineIP != nil {
+					policy.OnlineIP(userID, ip)
+				}
+				result.UserOnlineIP[userID] = append(result.UserOnlineIP[userID], ip)
+			}
+		}
+	}
 	return result, nil
 }
 

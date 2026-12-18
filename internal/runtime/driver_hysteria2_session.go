@@ -17,6 +17,7 @@ type hysteriaSession struct {
 	cancel    context.CancelFunc
 	resources map[uint64]io.Closer
 	nextID    uint64
+	remoteIP  string
 }
 
 func (s *hysteriaSession) track(resource io.Closer) (func(), bool) {

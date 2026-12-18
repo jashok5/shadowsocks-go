@@ -6,10 +6,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/jashok5/shadowsocks-go/internal/api"
 	"github.com/jashok5/shadowsocks-go/internal/config"
+	"github.com/jashok5/shadowsocks-go/internal/model"
+	"github.com/jashok5/shadowsocks-go/internal/runtime"
 	"go.uber.org/zap"
 )
 
@@ -37,6 +40,22 @@ func TestResolveRuntimeDriverRejectsUnsupportedSort(t *testing.T) {
 	}
 }
 
+func TestBuildRuntimeRegistersVLESSAndHysteria2(t *testing.T) {
+	manager, err := BuildRuntime(config.Config{}, "vless", zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Stop(context.Background())
+
+	for _, sort := range []int{15, 17} {
+		if err := manager.Sync(context.Background(), runtime.SyncInput{NodeID: 1, NodeInfo: model.NodeInfo{Sort: sort}}); err == nil {
+			t.Fatalf("expected sort %d config validation to fail for empty node data, proving it reached registered protocol", sort)
+		} else if strings.Contains(err.Error(), "unsupported node protocol sort") {
+			t.Fatalf("sort %d was not registered: %v", sort, err)
+		}
+	}
+}
+
 func TestResolveRuntimeDriverRejectsMismatchedExplicitDriver(t *testing.T) {
 	for driver, nodeSort := range map[string]int{"ssr": 15, "atp": 0} {
 		t.Run(driver, func(t *testing.T) {
@@ -57,7 +76,7 @@ func TestResolveRuntimeDriverRejectsMismatchedExplicitDriver(t *testing.T) {
 }
 
 func TestResolveRuntimeDriverMapsSupportedLegacySorts(t *testing.T) {
-	for sort, want := range map[int]string{0: "ss-auto", 11: "ssr", 12: "ssr", 13: "ssr", 14: "ssr", 16: "atp", 17: "hy2"} {
+	for sort, want := range map[int]string{0: "ss-auto", 11: "ssr", 12: "ssr", 13: "ssr", 14: "ssr", 15: "vless", 16: "atp", 17: "hy2"} {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write([]byte(`{"ret":1,"data":{"sort":` + strconv.Itoa(sort) + `}}`))
 		}))

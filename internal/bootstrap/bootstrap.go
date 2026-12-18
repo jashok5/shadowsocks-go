@@ -85,7 +85,11 @@ func BuildUpdater(cfg config.Config, log *zap.Logger, configPath string) (*updat
 }
 
 func BuildRuntime(cfg config.Config, resolvedDriver string, log *zap.Logger) (runtime.Manager, error) {
-	drv, err := runtime.NewDriver(resolvedDriver, log, runtime.DriverTuning{
+	managerDriver := resolvedDriver
+	if strings.EqualFold(strings.TrimSpace(managerDriver), "hy2") || strings.EqualFold(strings.TrimSpace(managerDriver), "vless") {
+		managerDriver = "mock"
+	}
+	drv, err := runtime.NewDriver(managerDriver, log, runtime.DriverTuning{
 		MaxUDPSessionPerPort:      cfg.RT.MaxUDPSessionPerPort,
 		MaxUDPResolveCacheEntries: cfg.RT.MaxUDPResolveCacheEntries,
 		HandshakeMaxConcurrent:    cfg.RT.HandshakeMaxConcurrent,

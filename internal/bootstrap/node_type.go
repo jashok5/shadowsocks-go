@@ -44,6 +44,12 @@ func ResolveRuntimeDriver(ctx context.Context, cfg config.Config, apiClient *api
 		} else if driver != "ssr" {
 			return "", nodeInfo, fmt.Errorf("runtime driver %q does not support node sort=%d", driver, nodeInfo.Sort)
 		}
+	case 15:
+		if driver == "auto" {
+			resolved = "vless"
+		} else if driver != "vless" {
+			return "", nodeInfo, fmt.Errorf("runtime driver %q does not support node sort=%d", driver, nodeInfo.Sort)
+		}
 	case 16:
 		if driver == "auto" {
 			resolved = "atp"
