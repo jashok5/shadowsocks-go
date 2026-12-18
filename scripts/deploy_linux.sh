@@ -44,7 +44,7 @@ ln -sf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime
 dnf update -y
 dnf install epel-release -y
 dnf config-manager --enable crb
-dnf install wget yq -y
+dnf install wget jq -y
 echo -e "\n# Enable BBR congestion control\nnet.core.default_qdisc = fq\nnet.ipv4.tcp_congestion_control = bbr" | sudo tee -a /etc/sysctl.conf
 sysctl -p
 
@@ -72,12 +72,7 @@ else
   JQ_BIN=""
 fi
 
-if command -v yq >/dev/null 2>&1; then
-  YQ_BIN="yq"
-else
-  echo "未找到 yq，无法安全写入配置文件，请先安装 yq v4+"
-  exit 1
-fi
+YQ_BIN="$INSTALL_DIR/yq"
 
 NODE_ID="${NODE_ID:-}"
 API_URL="${API_URL:-}"
@@ -203,6 +198,40 @@ download_text() {
   $FETCH_CMD "$url"
 }
 
+install_latest_yq() {
+  local asset_name="yq_linux_${GOARCH}"
+  local release_json asset url digest actual
+
+  echo "下载最新版 yq ($asset_name)..."
+  release_json="$(download_text 'https://api.github.com/repos/mikefarah/yq/releases/latest')"
+  if ! asset="$(jq -er --arg name "$asset_name" '
+    .assets[] | select(.name == $name) | [.browser_download_url, .digest] | @tsv
+  ' <<< "$release_json")"; then
+    echo "yq 最新版中未找到 $asset_name" >&2
+    exit 1
+  fi
+  IFS=$'\t' read -r url digest <<< "$asset"
+  if [[ -z "$url" || ! "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+    echo "yq 发布文件缺少下载地址或有效的 SHA-256 摘要" >&2
+    exit 1
+  fi
+
+  download_text "$url" > "$tmp_dir/yq"
+  actual="$( $SHA_CMD "$tmp_dir/yq" | awk '{print $1}' )"
+  if [[ "$actual" != "${digest#sha256:}" ]]; then
+    echo "yq 二进制校验失败" >&2
+    exit 1
+  fi
+
+  chmod 0755 "$tmp_dir/yq"
+  if ! "$tmp_dir/yq" eval -e -n 'if true then true else false end' >/dev/null; then
+    echo "下载的 yq 无法执行所需的条件表达式" >&2
+    exit 1
+  fi
+  mv -f "$tmp_dir/yq" "$YQ_BIN"
+  "$YQ_BIN" --version
+}
+
 resolve_release() {
   local release_json
   if [[ "$RELEASE_TAG" == "latest" ]]; then
@@ -262,8 +291,10 @@ resolve_release
 echo "发布版本: $RELEASE_VERSION"
 echo "目标架构: linux/$GOARCH"
 
-tmp_dir="$(mktemp -d)"
+tmp_dir="$(mktemp -d "$INSTALL_DIR/.deploy.XXXXXXXX")"
 trap 'rm -rf "$tmp_dir"' EXIT
+
+install_latest_yq
 
 echo "下载 node 程序..."
 download_text "$BINARY_URL" > "$tmp_dir/$ASSET_NAME"
