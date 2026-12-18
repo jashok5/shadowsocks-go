@@ -446,6 +446,7 @@ func mergeYAML(baseContent []byte, overrideContent []byte) ([]byte, error) {
 		{"api", "url"},
 		{"api", "token"},
 		{"panel", "token"},
+		{"vless", "reality", "private_key"},
 	}
 	for _, p := range preservePaths {
 		if v, ok := getMapPath(override, p); ok {

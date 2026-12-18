@@ -5,6 +5,10 @@ node:
   mu_regex: "%5m%id.%suffix"
   mu_suffix: "windows.com"
 
+vless:
+  reality:
+    private_key: "BASE64URL_X25519_PRIVATE_KEY"
+
 api:
   interface: modwebapi
   url: https://api.example.com

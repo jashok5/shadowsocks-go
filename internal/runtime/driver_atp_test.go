@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"testing"
 	"time"
 
@@ -17,13 +18,11 @@ func installATPTestTLSHooks(t *testing.T) {
 	origBuildTLS := atpBuildTLSConfig
 	origEnsure := atpEnsureCertificateReadyWithTry
 	origReadState := atpReadCertificateCacheState
-	origStartChallenge := atpStartACMEChallengeListener
 	origStartMaint := atpStartCertificateMaintenance
 	t.Cleanup(func() {
 		atpBuildTLSConfig = origBuildTLS
 		atpEnsureCertificateReadyWithTry = origEnsure
 		atpReadCertificateCacheState = origReadState
-		atpStartACMEChallengeListener = origStartChallenge
 		atpStartCertificateMaintenance = origStartMaint
 	})
 	atpBuildTLSConfig = func(_ *atpInit.Config, _ atpPanel.NodeInfo) (*tls.Config, error) {
@@ -41,10 +40,28 @@ func installATPTestTLSHooks(t *testing.T) {
 	atpReadCertificateCacheState = func(context.Context, string) (atpInit.CertificateCacheState, error) {
 		return atpInit.CertificateCacheState{}, nil
 	}
-	atpStartACMEChallengeListener = func(context.Context, *zap.Logger, string, int, *tls.Config) error {
-		return nil
-	}
 	atpStartCertificateMaintenance = func(context.Context, *zap.Logger, *tls.Config, string) {}
+}
+
+func TestATPDriverPreparesHTTP01WithValidCache(t *testing.T) {
+	installATPTestTLSHooks(t)
+	atpReadCertificateCacheState = func(context.Context, string) (atpInit.CertificateCacheState, error) {
+		return atpInit.CertificateCacheState{Exists: true, NotAfter: time.Now().Add(60 * 24 * time.Hour)}, nil
+	}
+	listenerErr := errors.New("HTTP-01 listener unavailable")
+	atpEnsureCertificateReadyWithTry = func(context.Context, *zap.Logger, *tls.Config, string, time.Duration, time.Duration) error {
+		return listenerErr
+	}
+	driver := NewATPDriver(zap.NewNop())
+	err := driver.ApplyATP(context.Background(), ATPConfig{
+		NodeInfo: model.NodeInfo{Sort: 16, Server: "cache.example.com;port=443|transport=tls"},
+	})
+	if !errors.Is(err, listenerErr) {
+		t.Fatalf("expected cached certificate to still prepare HTTP-01 renewal listener, got %v", err)
+	}
+	if driver.Stats().ProxyActive {
+		t.Fatal("proxy started despite HTTP-01 preparation failure")
+	}
 }
 
 func TestATPDriverSyncAndSnapshot(t *testing.T) {

@@ -95,7 +95,19 @@ func BuildRuntime(cfg config.Config, resolvedDriver string, log *zap.Logger) (ru
 	if err != nil {
 		return nil, err
 	}
-	return runtime.NewMemoryManagerWithDriver(log, drv, ResolveReconcileWorkers(cfg.RT.ReconcileWorkers)), nil
+	manager := runtime.NewMemoryManagerWithDriver(log, drv, ResolveReconcileWorkers(cfg.RT.ReconcileWorkers))
+	protocols := runtime.NewNodeProtocolRegistry()
+	if err := protocols.RegisterConcrete(15, runtime.NewVLESSDriver); err != nil {
+		return nil, err
+	}
+	if err := protocols.RegisterConcrete(runtime.Hysteria2Sort, runtime.NewHysteria2Driver); err != nil {
+		return nil, err
+	}
+	if err := manager.SetNodeProtocolRegistry(protocols); err != nil {
+		return nil, err
+	}
+	manager.SetVLESSRealityPrivateKey(cfg.VLESS.Reality.PrivateKey)
+	return manager, nil
 }
 
 func BuildAPIClient(cfg config.Config, log *zap.Logger) *api.Client {

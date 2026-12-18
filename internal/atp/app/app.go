@@ -20,24 +20,26 @@ import (
 	"github.com/jashok5/shadowsocks-go/internal/atp/state"
 	"github.com/jashok5/shadowsocks-go/internal/atp/transport"
 	"github.com/jashok5/shadowsocks-go/internal/hoststats"
+	"github.com/jashok5/shadowsocks-go/internal/runtime"
 
 	"go.uber.org/zap"
 )
 
 type App struct {
-	cfg     *initialize.Config
-	logger  *zap.Logger
-	tlsCfg  *tls.Config
-	tlsSNI  string
-	store   *state.Store
-	panel   *panel.Client
-	proxy   *proxy.Server
-	usage   *reporter.Collector
-	limiter *limiter.Manager
-	connMgr *concurrency.Manager
-	audit   *audit.Engine
-	retryQ  *reporter.RetryQueue
-	startAt time.Time
+	cfg        *initialize.Config
+	logger     *zap.Logger
+	tlsCfg     *tls.Config
+	tlsSNI     string
+	store      *state.Store
+	panel      *panel.Client
+	proxy      *proxy.Server
+	usage      *reporter.Collector
+	limiter    *limiter.Manager
+	connMgr    *concurrency.Manager
+	ipRegistry *runtime.UserIPConnectionRegistry
+	audit      *audit.Engine
+	retryQ     *reporter.RetryQueue
+	startAt    time.Time
 }
 
 func New(cfg *initialize.Config, logger *zap.Logger) (*App, error) {
@@ -99,7 +101,12 @@ func New(cfg *initialize.Config, logger *zap.Logger) (*App, error) {
 		return nil, err
 	}
 
-	return &App{cfg: cfg, logger: logger, tlsCfg: tlsCfg, tlsSNI: sni, store: store, panel: pc, proxy: px, usage: usage, limiter: rl, connMgr: cm, audit: auditEngine, retryQ: retryQueue, startAt: time.Now()}, nil
+	app := &App{cfg: cfg, logger: logger, tlsCfg: tlsCfg, tlsSNI: sni, store: store, panel: pc, proxy: px, usage: usage, limiter: rl, connMgr: cm, audit: auditEngine, retryQ: retryQueue, startAt: time.Now()}
+	app.ipRegistry = runtime.NewUserIPConnectionRegistry()
+	px.SetAllowIP(func(userID int32, ip string, closeSession func()) (func(), error) {
+		return app.ipRegistry.Register(int(userID), ip, closeSession)
+	})
+	return app, nil
 }
 
 func (a *App) Run(ctx context.Context) error {
@@ -150,6 +157,7 @@ func (a *App) initialSync(ctx context.Context) error {
 		return err
 	}
 	a.store.Update(buildSnapshot(node, users))
+	a.updateIPPolicies(users)
 	a.applyNodeLimit(node)
 	a.applyUserPolicies(users)
 	a.logger.Info("initial snapshot loaded", zap.Int("users", len(users)), zap.Int("sort", node.Sort))
@@ -203,6 +211,7 @@ func (a *App) refreshUsersLoop(ctx context.Context) {
 				continue
 			}
 			a.applyUserPolicies(users)
+			a.updateIPPolicies(users)
 			snap := a.store.Load()
 			snap.UsersByID, snap.UsersByToken, snap.UsersByPwd = buildUserIndexes(users)
 			snap.UpdatedAt = time.Now()
@@ -279,6 +288,7 @@ func buildUserIndexes(users []panel.UserInfo) (map[int32]state.UserPolicy, map[s
 			Password:       pwd,
 			NodeSpeedLimit: user.NodeSpeedlimit,
 			NodeConnector:  user.NodeConnector,
+			DisconnectIP:   user.DisconnectIP,
 		}
 		byID[user.ID] = policy
 		byToken[token] = append(byToken[token], policy)
@@ -407,10 +417,7 @@ func (a *App) applyUserPolicies(users []panel.UserInfo) {
 			mbps = 0
 		}
 		a.limiter.SetUserLimit(user.ID, mbps)
-		limit := user.NodeConnector
-		if limit <= 0 {
-			limit = a.cfg.Policy.MaxConnsPerUser
-		}
+		limit := a.cfg.Policy.MaxConnsPerUser
 		a.connMgr.SetLimit(user.ID, limit)
 	}
 	for userID := range a.store.Load().UsersByID {
@@ -419,6 +426,17 @@ func (a *App) applyUserPolicies(users []panel.UserInfo) {
 			a.connMgr.SetLimit(userID, 0)
 		}
 	}
+}
+
+func (a *App) updateIPPolicies(users []panel.UserInfo) {
+	policies := make([]runtime.ProtocolUser, 0, len(users))
+	for _, user := range users {
+		policies = append(policies, runtime.ProtocolUser{
+			ID: int(user.ID), MaxConnections: user.NodeConnector, Enabled: true,
+			DisconnectIP: strings.Split(user.DisconnectIP, ","),
+		})
+	}
+	a.ipRegistry.Update(policies)
 }
 
 func convertRules(in []panel.DetectRule) []audit.Rule {

@@ -69,9 +69,21 @@ type OverviewResponse struct {
 		NumGC      uint32 `json:"num_gc"`
 		RSSBytes   uint64 `json:"rss_bytes"`
 	} `json:"mem"`
-	SSStats  []runtime.PortRuntimeStat  `json:"ss_stats,omitempty"`
-	SSRStats []runtime.SSRPortCacheStat `json:"ssr_stats,omitempty"`
-	ATPStats *runtime.ATPRuntimeStat    `json:"atp_stats,omitempty"`
+	SSStats        []runtime.PortRuntimeStat  `json:"ss_stats,omitempty"`
+	SSRStats       []runtime.SSRPortCacheStat `json:"ssr_stats,omitempty"`
+	ATPStats       *runtime.ATPRuntimeStat    `json:"atp_stats,omitempty"`
+	VLESSStats     []NodeProtocolStat         `json:"vless_stats,omitempty"`
+	Hysteria2Stats []NodeProtocolStat         `json:"hysteria2_stats,omitempty"`
+}
+
+type NodeProtocolStat struct {
+	Protocol      string `json:"protocol"`
+	NodeID        int    `json:"node_id"`
+	ListenAddress string `json:"listen_address"`
+	ListenPort    int    `json:"listen_port"`
+	Users         int    `json:"users"`
+	Running       bool   `json:"running"`
+	LastError     string `json:"last_error,omitempty"`
 }
 
 type UserDetailResponse struct {
@@ -437,6 +449,19 @@ func (s *Server) buildOverview(snap runtime.Snapshot) OverviewResponse {
 			resp.WrongIPs = countATPAbnormalIPs(resp.UserList)
 		}
 	}
+	for nodeID, protocol := range snap.NodeProtocols {
+		stat := NodeProtocolStat{NodeID: nodeID, ListenAddress: protocol.ListenAddress, ListenPort: protocol.ListenPort, Users: protocol.Users, Running: protocol.Running, LastError: protocol.LastError}
+		switch protocol.Sort {
+		case 15:
+			stat.Protocol = "VLESS"
+			resp.VLESSStats = append(resp.VLESSStats, stat)
+		case runtime.Hysteria2Sort:
+			stat.Protocol = "Hysteria2"
+			resp.Hysteria2Stats = append(resp.Hysteria2Stats, stat)
+		}
+	}
+	sort.Slice(resp.VLESSStats, func(i, j int) bool { return resp.VLESSStats[i].NodeID < resp.VLESSStats[j].NodeID })
+	sort.Slice(resp.Hysteria2Stats, func(i, j int) bool { return resp.Hysteria2Stats[i].NodeID < resp.Hysteria2Stats[j].NodeID })
 
 	return resp
 }

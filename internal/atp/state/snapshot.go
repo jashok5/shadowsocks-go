@@ -12,6 +12,7 @@ type UserPolicy struct {
 	Password       string
 	NodeSpeedLimit float64
 	NodeConnector  int
+	DisconnectIP   string
 }
 
 type NodeInfo struct {

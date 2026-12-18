@@ -63,8 +63,11 @@ type ssPortRuntime struct {
 	tcpDrop   atomic.Int64
 	udpDrop   atomic.Int64
 
-	onlineMu sync.RWMutex
-	onlineIP map[string]struct{}
+	onlineMu     sync.RWMutex
+	onlineIP     map[string]struct{}
+	userOnlineIP map[int]map[string]struct{}
+	trafficMu    sync.Mutex
+	userTraffic  map[int]model.PortTransfer
 
 	detectMu sync.RWMutex
 	detect   map[int]struct{}
@@ -207,8 +210,20 @@ func (d *SSDriver) Snapshot(_ context.Context) (DriverSnapshot, error) {
 		up := rt.upload.Load()
 		down := rt.download.Load()
 		out.Transfer[port] = model.PortTransfer{Upload: up, Download: down}
+		rt.trafficMu.Lock()
+		for id, transfer := range rt.userTraffic {
+			current := out.UserTransfer[id]
+			out.UserTransfer[id] = model.PortTransfer{Upload: current.Upload + transfer.Upload, Download: current.Download + transfer.Download}
+		}
+		rt.trafficMu.Unlock()
 
 		rt.onlineMu.Lock()
+		for id, userIPs := range rt.userOnlineIP {
+			for ip := range userIPs {
+				out.UserOnlineIP[id] = append(out.UserOnlineIP[id], ip)
+			}
+		}
+		clear(rt.userOnlineIP)
 		ips := make([]string, 0, len(rt.onlineIP))
 		for ip := range rt.onlineIP {
 			ips = append(ips, ip)
@@ -271,6 +286,16 @@ func (d *SSDriver) AddOnlineIP(port int, ip string) {
 	rt.onlineMu.Unlock()
 }
 
+func (d *SSDriver) RegisterClientIP(port, userID int, rawIP string, closeSession func()) (func(), error) {
+	d.mu.RLock()
+	rt := d.ports[port]
+	d.mu.RUnlock()
+	if rt == nil || rt.cfg.IPConnections == nil {
+		return func() {}, nil
+	}
+	return rt.cfg.IPConnections.Register(userID, rawIP, closeSession)
+}
+
 func (d *SSDriver) AddDetectRule(port int, ruleID int) {
 	d.mu.RLock()
 	rt, ok := d.ports[port]
@@ -286,6 +311,9 @@ func (d *SSDriver) AddDetectRule(port int, ruleID int) {
 func (d *SSDriver) startPortLocked(ctx context.Context, cfg PortConfig) (*ssPortRuntime, error) {
 	method := normalizeCipherName(cfg.Method)
 	ciph, err := core.PickCipher(method, nil, cfg.Password)
+	if cfg.IsMultiUser {
+		ciph, err = core.NewMultiUserCipher(method, cfg.Users)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("pick cipher for port %d method=%s normalized=%s: %w", cfg.Port, cfg.Method, method, err)
 	}
@@ -296,6 +324,8 @@ func (d *SSDriver) startPortLocked(ctx context.Context, cfg PortConfig) (*ssPort
 		ctx:            rctx,
 		cancel:         cancel,
 		onlineIP:       make(map[string]struct{}),
+		userOnlineIP:   make(map[int]map[string]struct{}),
+		userTraffic:    make(map[int]model.PortTransfer),
 		detect:         make(map[int]struct{}),
 		tcpSem:         make(chan struct{}, maxTCPConnPerPort),
 		udpSem:         make(chan struct{}, maxUDPPendingPerPort),
@@ -384,6 +414,7 @@ func (d *SSDriver) serveTCP(rt *ssPortRuntime) {
 		}
 		rt.wg.Add(1)
 		go func(c net.Conn, clientIP string, lease handshakeLease) {
+			defer rt.wg.Done()
 			handshakeReleased := false
 			releaseHandshake := func() {
 				if handshakeReleased {
@@ -403,12 +434,7 @@ func (d *SSDriver) serveTCP(rt *ssPortRuntime) {
 			defer releaseToken(rt.tcpSem)
 			rt.activeTCP.Add(1)
 			defer rt.activeTCP.Add(-1)
-			defer rt.wg.Done()
 			defer c.Close()
-			if addr, ok := c.RemoteAddr().(*net.TCPAddr); ok {
-				d.AddOnlineIP(port, addr.IP.String())
-			}
-
 			_ = c.SetReadDeadline(time.Now().Add(handshakeReadTimeout))
 			target, err := socks.ReadAddr(c)
 			_ = c.SetReadDeadline(time.Time{})
@@ -419,6 +445,15 @@ func (d *SSDriver) serveTCP(rt *ssPortRuntime) {
 				return
 			}
 			releaseHandshake()
+			userID := ssAuthenticatedUserID(c, rt.cfg.UserID)
+			if rt.cfg.IPConnections != nil {
+				releaseIP, err := rt.cfg.IPConnections.Register(userID, clientIP, func() { _ = c.Close() })
+				if err != nil {
+					return
+				}
+				defer releaseIP()
+			}
+			d.addSSOnlineIP(rt, userID, clientIP)
 
 			host, portText, splitErr := net.SplitHostPort(target.String())
 			if splitErr != nil {
@@ -448,7 +483,7 @@ func (d *SSDriver) serveTCP(rt *ssPortRuntime) {
 			} else {
 				rt.detectMu.Unlock()
 			}
-			relayCounted(rt.ctx, rt.limitUp, rt.limitDown, port, c, remote, d.AddTraffic)
+			relayCounted(rt.ctx, rt.limitUp, rt.limitDown, port, c, remote, func(_ int, up, down int64) { d.addSSTraffic(rt, userID, up, down) })
 		}(conn, clientIP, lease)
 	}
 }
@@ -498,6 +533,10 @@ func (d *SSDriver) serveUDP(rt *ssPortRuntime) {
 }
 
 func (d *SSDriver) processUDPPacket(rt *ssPortRuntime, port int, raddr net.Addr, payload []byte) {
+	userID := ssAuthenticatedUserID(raddr, rt.cfg.UserID)
+	if rt.cfg.IPConnections != nil && !rt.cfg.IPConnections.AllowPacket(userID, raddr.String()) {
+		return
+	}
 	target := socks.SplitAddr(payload)
 	if target == nil {
 		return
@@ -520,9 +559,7 @@ func (d *SSDriver) processUDPPacket(rt *ssPortRuntime, port int, raddr net.Addr,
 		rt.detectMu.Unlock()
 	}
 
-	if udpAddr, ok := raddr.(*net.UDPAddr); ok {
-		d.AddOnlineIP(port, udpAddr.IP.String())
-	}
+	d.addSSOnlineIP(rt, userID, addrIP(raddr))
 
 	sess, err := d.getOrCreateUDPSession(rt, port, raddr, targetAddr)
 	if err != nil {
@@ -538,7 +575,7 @@ func (d *SSDriver) processUDPPacket(rt *ssPortRuntime, port int, raddr net.Addr,
 	if err = writeUDPToConn(rt.ctx, rt.limitUp, conn, body); err != nil {
 		return
 	}
-	d.AddTraffic(port, 0, int64(len(body)))
+	d.addSSTraffic(rt, userID, 0, int64(len(body)))
 }
 
 func relayCounted(ctx context.Context, upLimit, downLimit *rate.Limiter, port int, left, right net.Conn, addTraffic func(int, int64, int64)) {
@@ -546,6 +583,8 @@ func relayCounted(ctx context.Context, upLimit, downLimit *rate.Limiter, port in
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
+		defer left.Close()
+		defer right.Close()
 		buf := acquireRelayBuf()
 		defer releaseRelayBuf(buf)
 		for {
@@ -572,6 +611,8 @@ func relayCounted(ctx context.Context, upLimit, downLimit *rate.Limiter, port in
 	}()
 	go func() {
 		defer wg.Done()
+		defer left.Close()
+		defer right.Close()
 		buf := acquireRelayBuf()
 		defer releaseRelayBuf(buf)
 		for {
@@ -603,6 +644,13 @@ func relayCounted(ctx context.Context, upLimit, downLimit *rate.Limiter, port in
 }
 
 func (d *SSDriver) udpSessionKey(raddr net.Addr, target *net.UDPAddr) string {
+	if user, ok := raddr.(interface{ UserID() int }); ok {
+		targetText := ""
+		if target != nil {
+			targetText = target.String()
+		}
+		return buildUDPAssocKey(udpAssocKeyClientUID, raddr, "", user.UserID()) + "|" + targetText
+	}
 	if target == nil {
 		return buildUDPAssocKey(udpAssocKeyClientTarget, raddr, "", 0)
 	}
@@ -668,12 +716,16 @@ func (d *SSDriver) startUDPSessionReader(rt *ssPortRuntime, port int, sess *udpS
 			if clientAddr == nil || len(srcAddr) == 0 {
 				return
 			}
+			userID := ssAuthenticatedUserID(clientAddr, rt.cfg.UserID)
+			if rt.cfg.IPConnections != nil && !rt.cfg.IPConnections.AllowPacketReply(userID, clientAddr.String()) {
+				return
+			}
 			writer := newSSUDPResponseWriter(rt.udpConn, clientAddr, srcAddr)
 			if err := writer.WriteResponse(payload, source); err != nil {
 				return
 			}
 			_ = waitLimiter(rt.ctx, rt.limitDown, len(payload))
-			d.AddTraffic(port, int64(len(payload)), 0)
+			d.addSSTraffic(rt, userID, int64(len(payload)), 0)
 		},
 		OnError: func(err error, kind udpAssocErrorKind) {
 			if kind != udpAssocErrIO {
@@ -768,6 +820,9 @@ func canHotReloadSS(oldCfg, newCfg PortConfig) bool {
 		return false
 	}
 	if oldCfg.IsMultiUser != newCfg.IsMultiUser {
+		return false
+	}
+	if hashUsers(oldCfg.Users) != hashUsers(newCfg.Users) {
 		return false
 	}
 	if oldCfg.ProtocolParam != newCfg.ProtocolParam || oldCfg.ObfsParam != newCfg.ObfsParam {

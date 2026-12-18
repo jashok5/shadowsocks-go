@@ -11,6 +11,7 @@ import (
 
 type Config struct {
 	Node     NodeConfig     `mapstructure:"node"`
+	VLESS    VLESSConfig    `mapstructure:"vless"`
 	API      APIConfig      `mapstructure:"api"`
 	Panel    PanelConfig    `mapstructure:"panel"`
 	Sync     SyncConfig     `mapstructure:"sync"`
@@ -19,6 +20,14 @@ type Config struct {
 	Security SecurityConfig `mapstructure:"security"`
 	Update   UpdateConfig   `mapstructure:"update"`
 	Log      LogConfig      `mapstructure:"log"`
+}
+
+type VLESSConfig struct {
+	Reality VLESSRealityConfig `mapstructure:"reality"`
+}
+
+type VLESSRealityConfig struct {
+	PrivateKey string `mapstructure:"private_key"`
 }
 
 type PanelConfig struct {
@@ -225,9 +234,9 @@ func (c Config) Validate() error {
 		return fmt.Errorf("runtime.reconcile_workers must be >= 0")
 	}
 	switch strings.ToLower(strings.TrimSpace(c.RT.Driver)) {
-	case "", "mock", "ss", "ssr", "atp", "auto":
+	case "", "mock", "ss", "ssr", "atp", "hy2", "auto":
 	default:
-		return fmt.Errorf("runtime.driver must be one of auto,mock,ss,ssr,atp")
+		return fmt.Errorf("runtime.driver must be one of auto,mock,ss,ssr,atp,hy2")
 	}
 	if c.RT.ATP.HandshakeTimeout <= 0 {
 		return fmt.Errorf("runtime.atp.handshake_timeout must be > 0")

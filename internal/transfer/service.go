@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"regexp"
 	goRuntime "runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -27,21 +29,24 @@ import (
 )
 
 type Service struct {
-	cpu           hoststats.Sampler
-	cfg           config.Config
-	configPath    string
-	log           *zap.Logger
-	api           *api.Client
-	runtime       runtime.Manager
-	updater       *updater.Updater
-	version       string
-	nextUpdate    time.Time
-	autoBlock     *autoblock.Service
-	abCancel      context.CancelFunc
-	abDone        chan struct{}
-	lastTraffic   map[int]model.PortTransfer
-	failCount     atomic.Int64
-	configModTime time.Time
+	syncMu           sync.Mutex
+	cpu              hoststats.Sampler
+	cfg              config.Config
+	configPath       string
+	log              *zap.Logger
+	api              *api.Client
+	runtime          runtime.Manager
+	updater          *updater.Updater
+	version          string
+	nextUpdate       time.Time
+	autoBlock        *autoblock.Service
+	abCancel         context.CancelFunc
+	abDone           chan struct{}
+	lastTraffic      map[int]model.PortTransfer
+	trafficOutbox    *trafficOutbox
+	trafficOutboxErr error
+	failCount        atomic.Int64
+	configModTime    time.Time
 }
 
 var ErrRestartRequired = errors.New("restart required after update")
@@ -53,7 +58,7 @@ func NewService(cfg config.Config, configPath string, log *zap.Logger, client *a
 	if cfg.Security.AutoBlock.Enabled {
 		ab = autoblock.New(log, cfg.Security.AutoBlock, client, rt)
 	}
-	return &Service{
+	svc := &Service{
 		cfg:           cfg,
 		configPath:    configPath,
 		log:           log,
@@ -65,6 +70,20 @@ func NewService(cfg config.Config, configPath string, log *zap.Logger, client *a
 		lastTraffic:   make(map[int]model.PortTransfer),
 		configModTime: readConfigModTime(configPath),
 	}
+	if strings.TrimSpace(configPath) == "" {
+		svc.trafficOutboxErr = errors.New("config path is required for durable traffic reporting")
+		log.Error("traffic outbox initialization failed", logger.Err(svc.trafficOutboxErr))
+		return svc
+	}
+	outbox, err := newTrafficOutbox(configPath + ".traffic-outbox.json")
+	if err != nil {
+		log.Error("traffic outbox initialization failed", logger.Err(err))
+		svc.trafficOutboxErr = err
+	} else {
+		svc.trafficOutbox = outbox
+		svc.lastTraffic = outbox.state.LastTraffic
+	}
+	return svc
 }
 
 func (s *Service) Run(ctx context.Context) error {
@@ -126,6 +145,9 @@ func (s *Service) Stop(ctx context.Context) error {
 }
 
 func (s *Service) syncOnce(ctx context.Context) error {
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
+
 	cycleStart := time.Now()
 
 	phase := time.Now()
@@ -175,6 +197,7 @@ func (s *Service) syncOnce(ctx context.Context) error {
 
 	phase = time.Now()
 	in := runtime.SyncInput{
+		NodeID:   s.cfg.Node.ID,
 		NodeInfo: nodeInfo,
 		Users:    users,
 		Rules:    rules,
@@ -400,6 +423,9 @@ func sleepContext(ctx context.Context, d time.Duration) bool {
 }
 
 func (s *Service) reloadConfigIfNeeded() {
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
+
 	if strings.TrimSpace(s.configPath) == "" {
 		return
 	}
@@ -469,13 +495,33 @@ func (s *Service) checkUpdateIfNeeded(ctx context.Context) error {
 }
 
 func (s *Service) pushTraffic(ctx context.Context, current map[int]model.PortTransfer, userCurrent map[int]model.PortTransfer, portUser map[int]int) error {
+	if s.trafficOutboxErr != nil {
+		return fmt.Errorf("traffic outbox unavailable: %w", s.trafficOutboxErr)
+	}
+	if s.trafficOutbox != nil && s.trafficOutbox.state.Pending != nil {
+		if err := s.deliverTrafficReport(ctx); err != nil {
+			return err
+		}
+	}
 	if len(userCurrent) > 0 {
 		activeKeys := make(map[int]struct{}, len(userCurrent))
 		payload := make([]model.UserTraffic, 0, len(userCurrent))
+		nextTraffic := make(map[int]model.PortTransfer, len(userCurrent))
 		for uid, now := range userCurrent {
 			key := -uid
 			activeKeys[key] = struct{}{}
-			last := s.lastTraffic[key]
+			if now.Upload < 0 || now.Download < 0 || now.Upload > math.MaxInt64-now.Download {
+				return fmt.Errorf("invalid traffic counter for user_id=%d", uid)
+			}
+			last, hasBaseline := s.lastTraffic[key]
+			if !hasBaseline && now.Upload >= 0 && now.Download >= 0 {
+				if now.Upload == 0 && now.Download == 0 {
+					continue
+				}
+				nextTraffic[key] = now
+				payload = append(payload, model.UserTraffic{U: now.Upload, D: now.Download, UserID: uid})
+				continue
+			}
 			du := now.Upload - last.Upload
 			dd := now.Download - last.Download
 			if du < 0 || dd < 0 {
@@ -485,27 +531,45 @@ func (s *Service) pushTraffic(ctx context.Context, current map[int]model.PortTra
 			if du == 0 && dd == 0 {
 				continue
 			}
-			s.lastTraffic[key] = model.PortTransfer{Upload: now.Upload, Download: now.Download}
+			nextTraffic[key] = model.PortTransfer{Upload: now.Upload, Download: now.Download}
 			payload = append(payload, model.UserTraffic{U: du, D: dd, UserID: uid})
 		}
-		s.pruneLastTraffic(activeKeys)
 		if len(payload) > 0 {
 			s.log.Debug("post user traffic", zap.String("mode", "uid"), zap.Int("count", len(payload)), zap.Any("payload", payload))
-			return s.api.PostUserTraffic(ctx, payload)
+			if err := s.postTrafficReport(ctx, payload, nextTraffic); err != nil {
+				return err
+			}
+		} else {
+			if err := s.commitTrafficCursors(nextTraffic); err != nil {
+				return err
+			}
 		}
+		s.pruneLastTraffic(activeKeys)
 		s.log.Debug("post user traffic skipped", zap.String("mode", "uid"), zap.Int("count", 0))
 		return nil
 	}
 
 	activeKeys := make(map[int]struct{}, len(current))
 	payload := make([]model.UserTraffic, 0, len(current))
+	nextTraffic := make(map[int]model.PortTransfer, len(current))
 	for port, now := range current {
 		activeKeys[port] = struct{}{}
+		if now.Upload < 0 || now.Download < 0 || now.Upload > math.MaxInt64-now.Download {
+			return fmt.Errorf("invalid traffic counter for port=%d", port)
+		}
 		uid, ok := portUser[port]
 		if !ok {
 			continue
 		}
-		last := s.lastTraffic[port]
+		last, hasBaseline := s.lastTraffic[port]
+		if !hasBaseline && now.Upload >= 0 && now.Download >= 0 {
+			if now.Upload == 0 && now.Download == 0 {
+				continue
+			}
+			nextTraffic[port] = now
+			payload = append(payload, model.UserTraffic{U: now.Upload, D: now.Download, UserID: uid})
+			continue
+		}
 		du := now.Upload - last.Upload
 		dd := now.Download - last.Download
 		if du < 0 || dd < 0 {
@@ -515,28 +579,97 @@ func (s *Service) pushTraffic(ctx context.Context, current map[int]model.PortTra
 		if du == 0 && dd == 0 {
 			continue
 		}
-		s.lastTraffic[port] = model.PortTransfer{Upload: now.Upload, Download: now.Download}
+		nextTraffic[port] = model.PortTransfer{Upload: now.Upload, Download: now.Download}
 		payload = append(payload, model.UserTraffic{U: du, D: dd, UserID: uid})
 	}
-	s.pruneLastTraffic(activeKeys)
 	if len(payload) == 0 {
+		if err := s.commitTrafficCursors(nextTraffic); err != nil {
+			return err
+		}
+		s.pruneLastTraffic(activeKeys)
 		s.log.Debug("post user traffic skipped", zap.String("mode", "port_map"), zap.Int("count", 0))
 		return nil
 	}
 	s.log.Debug("post user traffic", zap.String("mode", "port_map"), zap.Int("count", len(payload)), zap.Any("payload", payload))
-	return s.api.PostUserTraffic(ctx, payload)
+	if err := s.postTrafficReport(ctx, payload, nextTraffic); err != nil {
+		return err
+	}
+	s.pruneLastTraffic(activeKeys)
+	return nil
 }
 
-func (s *Service) pruneLastTraffic(active map[int]struct{}) {
-	if len(s.lastTraffic) == 0 {
-		return
+func (s *Service) postTrafficReport(ctx context.Context, payload []model.UserTraffic, cursors map[int]model.PortTransfer) error {
+	if s.trafficOutbox == nil {
+		return fmt.Errorf("traffic outbox unavailable")
 	}
-	for key := range s.lastTraffic {
-		if _, ok := active[key]; ok {
-			continue
+	if s.trafficOutbox.state.Pending == nil {
+		id, err := newTrafficReportID()
+		if err != nil {
+			return err
 		}
-		delete(s.lastTraffic, key)
+		s.trafficOutbox.state.Pending = &trafficReport{ID: id, Payload: append([]model.UserTraffic(nil), payload...), Cursors: cloneTrafficCursors(cursors)}
+		if err := s.trafficOutbox.save(); err != nil {
+			s.trafficOutbox.state.Pending = nil
+			return fmt.Errorf("persist pending traffic report: %w", err)
+		}
 	}
+	return s.deliverTrafficReport(ctx)
+}
+
+func (s *Service) deliverTrafficReport(ctx context.Context) error {
+	report := s.trafficOutbox.state.Pending
+	if report == nil {
+		return nil
+	}
+	if err := s.api.PostUserTrafficReport(ctx, report.ID, report.Payload); err != nil {
+		return err
+	}
+	previous := s.trafficOutbox.state
+	s.trafficOutbox.state.LastTraffic = mergeTrafficCursors(previous.LastTraffic, report.Cursors)
+	s.trafficOutbox.state.Pending = nil
+	if err := s.trafficOutbox.save(); err != nil {
+		s.trafficOutbox.state = previous
+		return fmt.Errorf("persist acknowledged traffic report: %w", err)
+	}
+	s.lastTraffic = s.trafficOutbox.state.LastTraffic
+	return nil
+}
+
+func (s *Service) commitTrafficCursors(cursors map[int]model.PortTransfer) error {
+	if len(cursors) == 0 {
+		return nil
+	}
+	if s.trafficOutbox != nil {
+		next := mergeTrafficCursors(s.lastTraffic, cursors)
+		previous := s.trafficOutbox.state.LastTraffic
+		s.trafficOutbox.state.LastTraffic = next
+		if err := s.trafficOutbox.save(); err != nil {
+			s.trafficOutbox.state.LastTraffic = previous
+			return fmt.Errorf("persist traffic cursors: %w", err)
+		}
+		s.lastTraffic = next
+		return nil
+	}
+	if s.trafficOutboxErr != nil {
+		return fmt.Errorf("traffic outbox unavailable: %w", s.trafficOutboxErr)
+	}
+	maps.Copy(s.lastTraffic, cursors)
+	return nil
+}
+
+func cloneTrafficCursors(cursors map[int]model.PortTransfer) map[int]model.PortTransfer {
+	copy := make(map[int]model.PortTransfer, len(cursors))
+	maps.Copy(copy, cursors)
+	return copy
+}
+
+func mergeTrafficCursors(current, updates map[int]model.PortTransfer) map[int]model.PortTransfer {
+	merged := cloneTrafficCursors(current)
+	maps.Copy(merged, updates)
+	return merged
+}
+
+func (s *Service) pruneLastTraffic(map[int]struct{}) {
 }
 
 func (s *Service) uptimeText() string {

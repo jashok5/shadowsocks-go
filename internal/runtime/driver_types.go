@@ -23,6 +23,7 @@ type PortConfig struct {
 	UserID         int
 	Password       string
 	Users          map[int]string
+	IPConnections  *UserIPConnectionRegistry
 	UserSpeed      map[int]float64
 	Method         string
 	Protocol       string
@@ -55,6 +56,7 @@ type ATPConfig struct {
 	CertRetryGap     time.Duration
 
 	MaxConnsPerUser       int
+	IPConnections         *UserIPConnectionRegistry
 	MaxOpenStreamsPerUser int
 	EnableAuditBlock      bool
 	AuditBlockDuration    time.Duration

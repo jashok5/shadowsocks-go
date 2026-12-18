@@ -72,6 +72,62 @@ func TestMemoryManagerMUOnlyAndPortOffset(t *testing.T) {
 	}
 }
 
+func TestMemoryManagerSharedListenerUsesPerUserAuthAndIPPolicies(t *testing.T) {
+	drv := NewMockDriver()
+	mgr := NewMemoryManagerWithDriver(zap.NewNop(), drv, 2)
+	users := []model.User{
+		{ID: 10, Port: 1000, Passwd: "regular-pass", Method: "chacha20-ietf", Protocol: "auth_aes128_md5", IsMultiUser: 0, DisconnectIP: "192.0.2.10"},
+		{ID: 20, Port: 1000, Passwd: "shared-pass", Method: "chacha20-ietf", Protocol: "auth_aes128_md5", IsMultiUser: 2, DisconnectIP: "192.0.2.20"},
+	}
+	in := SyncInput{NodeInfo: model.NodeInfo{MUOnly: 1, PortOffset: 50}, Users: users}
+	if err := mgr.Sync(context.Background(), in); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := normalizeUsers(users, in.NodeInfo); len(got) != 1 || got[0].ID != 20 {
+		t.Fatalf("normalized users = %+v, want only shared listener account", got)
+	}
+	cfg := drv.configs[1050]
+	if cfg.UserID != 20 || !cfg.IsMultiUser || cfg.Password != "shared-pass" {
+		t.Fatalf("shared listener config = %+v", cfg)
+	}
+	if len(cfg.Users) != 1 || cfg.Users[10] != "regular-pass" {
+		t.Fatalf("expected only the actual client's credentials, got users %v", cfg.Users)
+	}
+	if cfg.IPConnections == nil {
+		t.Fatal("shared listener must use the IP policy registry")
+	}
+	if cfg.IPConnections.AllowPacket(10, "192.0.2.10") || !cfg.IPConnections.AllowPacket(10, "192.0.2.20") {
+		t.Fatal("expected only the authenticated user's IP ban to apply")
+	}
+}
+
+func TestNormalizeUsersLegacyModes(t *testing.T) {
+	users := []model.User{
+		{ID: 10, IsMultiUser: 0},
+		{ID: 20, IsMultiUser: 1},
+		{ID: 30, IsMultiUser: 2},
+	}
+	for _, tc := range []struct {
+		mode int
+		want []int
+	}{
+		{mode: -1, want: []int{10}},
+		{mode: 0, want: []int{10, 20, 30}},
+		{mode: 1, want: []int{20, 30}},
+	} {
+		got := normalizeUsers(users, model.NodeInfo{MUOnly: tc.mode})
+		if len(got) != len(tc.want) {
+			t.Fatalf("mu_only=%d: got %d listeners, want %d", tc.mode, len(got), len(tc.want))
+		}
+		for i, id := range tc.want {
+			if got[i].ID != id {
+				t.Fatalf("mu_only=%d: listener %d has ID %d, want %d", tc.mode, i, got[i].ID, id)
+			}
+		}
+	}
+}
+
 func TestMemoryManagerReloadOnRuleChange(t *testing.T) {
 	drv := NewMockDriver()
 	mgr := NewMemoryManagerWithDriver(zap.NewNop(), drv, 4)

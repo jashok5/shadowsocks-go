@@ -8,6 +8,7 @@ import (
 )
 
 type SyncInput struct {
+	NodeID     int
 	NodeInfo   model.NodeInfo
 	Users      []model.User
 	Rules      []model.DetectRule
@@ -37,14 +38,15 @@ type UserSwitchRule struct {
 }
 
 type Snapshot struct {
-	Transfer     map[int]model.PortTransfer
-	UserTransfer map[int]model.PortTransfer
-	PortUser     map[int]int
-	OnlineIP     map[int][]string
-	UserOnlineIP map[int][]string
-	Detect       map[int][]int
-	UserDetect   map[int][]int
-	WrongIP      []string
+	Transfer      map[int]model.PortTransfer
+	UserTransfer  map[int]model.PortTransfer
+	PortUser      map[int]int
+	OnlineIP      map[int][]string
+	UserOnlineIP  map[int][]string
+	Detect        map[int][]int
+	UserDetect    map[int][]int
+	WrongIP       []string
+	NodeProtocols map[int]NodeProtocolSnapshot
 }
 
 type Manager interface {

@@ -31,6 +31,7 @@ type UserInfo struct {
 	Passwd         string  `json:"passwd"`
 	NodeSpeedlimit float64 `json:"node_speedlimit"`
 	NodeConnector  int     `json:"node_connector"`
+	DisconnectIP   string  `json:"disconnect_ip"`
 }
 
 type NodeStatusRequest struct {

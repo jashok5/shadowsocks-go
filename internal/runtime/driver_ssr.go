@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"net"
 	"sort"
 	"strconv"
@@ -210,7 +211,7 @@ func (d *SSRDriver) Start(ctx context.Context, cfg PortConfig) error {
 		closeSessionCache(&inst.resolveMu, inst.resolvedAddrTTL)
 	})
 
-	d.log.Info("ssr driver start", zap.Int("port", cfg.Port), zap.String("method", cfg.Method), zap.String("protocol", cfg.Protocol), zap.String("obfs", cfg.Obfs))
+	d.log.Info("ssr driver start", zap.Int("port", cfg.Port), zap.String("method", cfg.Method), zap.String("protocol", cfg.Protocol), zap.String("obfs", cfg.Obfs), zap.Bool("multi_user", cfg.IsMultiUser), zap.Int("auth_users", len(cfg.Users)))
 	return nil
 }
 
@@ -220,8 +221,16 @@ func (d *SSRDriver) Reload(ctx context.Context, cfg PortConfig) error {
 	d.mu.RUnlock()
 	if ok && canHotReloadSSR(inst.cfg, cfg) {
 		usersPack := convertUsers(cfg.Users)
-		inst.proxy.Reload(usersPack)
 		d.mu.Lock()
+		previousUsers := inst.cfg.Users
+		previousPack := inst.usersPack
+		inst.proxy.Reload(usersPack)
+		if err := inst.updateUserLimits(cfg); err != nil {
+			inst.proxy.Reload(previousPack)
+			inst.cfg.Users = previousUsers
+			d.mu.Unlock()
+			return err
+		}
 		inst.cfg = cfg
 		inst.usersPack = usersPack
 		d.mu.Unlock()
@@ -232,6 +241,27 @@ func (d *SSRDriver) Reload(ctx context.Context, cfg PortConfig) error {
 		return err
 	}
 	return d.Start(ctx, cfg)
+}
+
+func (inst *ssrInstance) updateUserLimits(cfg PortConfig) error {
+	users := make(map[int]float64, len(cfg.UserSpeed))
+	for uid, speed := range cfg.UserSpeed {
+		if uid <= 0 || speed < 0 || math.IsNaN(speed) || math.IsInf(speed, 0) {
+			return fmt.Errorf("invalid ssr user rate policy: user_id=%d", uid)
+		}
+		users[uid] = resolveSpeedLimit(cfg.NodeSpeedLimit, speed)
+	}
+	for uid := range inst.limitUp {
+		if _, exists := users[uid]; !exists {
+			delete(inst.limitUp, uid)
+			delete(inst.limitDown, uid)
+		}
+	}
+	for uid, speed := range users {
+		inst.limitUp[uid] = updateRateLimiter(inst.limitUp[uid], speed)
+		inst.limitDown[uid] = updateRateLimiter(inst.limitDown[uid], speed)
+	}
+	return nil
 }
 
 func (d *SSRDriver) Stop(ctx context.Context, port int) error {
@@ -405,6 +435,13 @@ func (d *SSRDriver) addOnlineIP(port int, uid int, ip string) {
 		d.userOnlineIP[uid][ip] = struct{}{}
 		d.markPortUserOnlineLocked(port, uid, ip)
 	}
+}
+
+func (d *SSRDriver) registerClientIP(inst *ssrInstance, userID int, ip string, closeSession func()) (func(), error) {
+	if inst == nil || inst.cfg.IPConnections == nil {
+		return func() {}, nil
+	}
+	return inst.cfg.IPConnections.Register(userID, ip, closeSession)
 }
 
 func (d *SSRDriver) markPortUserOnlineLocked(port int, uid int, ip string) {
@@ -664,6 +701,9 @@ func (d *SSRDriver) serveSSRTCP(inst *ssrInstance) {
 				d.log.Debug("ssr tcp decorate failed", zap.Int("port", inst.port), zap.Error(err))
 				return
 			}
+			if !inst.cfg.IsMultiUser {
+				ssrd.UID = inst.cfg.UserID
+			}
 			ssrd.TrafficReport = inst.proxy.TrafficReport
 
 			_ = c.SetReadDeadline(time.Now().Add(ssrHandshakeTimeout))
@@ -685,12 +725,19 @@ func (d *SSRDriver) serveSSRTCP(inst *ssrInstance) {
 			releaseHandshake()
 
 			uid := ssrd.UID
-			if uid == 0 {
-				uid = inst.cfg.UserID
+			if uid <= 0 {
+				return
 			}
 			clientIP := addrIP(c.RemoteAddr())
-			if inst.proxy.OnlineReport != nil && uid > 0 && clientIP != "" {
-				inst.proxy.OnlineReport.Online(uid, clientIP)
+			if uid > 0 && clientIP != "" {
+				releaseIP, registerErr := d.registerClientIP(inst, uid, clientIP, func() { _ = c.Close() })
+				if registerErr != nil {
+					return
+				}
+				defer releaseIP()
+				if inst.proxy.OnlineReport != nil {
+					inst.proxy.OnlineReport.Online(uid, clientIP)
+				}
 			}
 			if inst.proxy.HostFirewall != nil && !inst.proxy.HostFirewall.JudgeHostWithReport(addr.GetAddress(), uid) {
 				return
@@ -715,10 +762,14 @@ func relayQuietLimited(ctx context.Context, left net.Conn, right net.Conn, upLim
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
+		defer left.Close()
+		defer right.Close()
 		relayOneWayLimited(ctx, left, right, upLimiter)
 	}()
 	go func() {
 		defer wg.Done()
+		defer left.Close()
+		defer right.Close()
 		relayOneWayLimited(ctx, right, left, downLimiter)
 	}()
 	wg.Wait()
@@ -786,6 +837,9 @@ func (d *SSRDriver) serveSSRUDP(inst *ssrInstance) {
 		d.log.Error("new ssr decorate for udp failed", zap.Int("port", inst.port), zap.Error(err))
 		return
 	}
+	if !inst.cfg.IsMultiUser {
+		ssrd.UID = inst.cfg.UserID
+	}
 	ssrd.TrafficReport = inst.proxy.TrafficReport
 
 	for {
@@ -813,8 +867,11 @@ func (d *SSRDriver) serveSSRUDP(inst *ssrInstance) {
 		}
 		payload := data[len(remoteAddr.Raw):]
 		uidInt := int(binaryx.LEBytesToUInt32(uid))
-		if uidInt == 0 {
-			uidInt = inst.cfg.UserID
+		if uidInt <= 0 {
+			continue
+		}
+		if inst.cfg.IPConnections != nil && !inst.cfg.IPConnections.AllowPacket(uidInt, addrIP(addr)) {
+			continue
 		}
 		if inst.proxy.OnlineReport != nil {
 			inst.proxy.OnlineReport.Online(uidInt, addrIP(addr))
@@ -826,7 +883,7 @@ func (d *SSRDriver) serveSSRUDP(inst *ssrInstance) {
 		d.applySSRDetect(uidInt, payload, inst.cfg.Detect)
 		upLimiter := inst.limitUp[uidInt]
 
-		assocKey := buildUDPAssocKey(udpAssocKeyClientOnly, addr, "", uidInt)
+		assocKey := buildUDPAssocKey(udpAssocKeyClientUID, addr, "", uidInt)
 		assoc, rerr := inst.getOrCreateUDPAssocWithReader(assocKey, uid, func(a *ssrUDPAssoc) {
 			d.startSSRUDPAssocReader(inst, ssrd, addr, a)
 		})
@@ -901,6 +958,13 @@ func (d *SSRDriver) startSSRUDPAssocReader(inst *ssrInstance, ssrd *vnetNetwork.
 			assoc.mu.Lock()
 			uid := append([]byte(nil), assoc.uid...)
 			assoc.mu.Unlock()
+			userID := int(binaryx.LEBytesToUInt32(uid))
+			if userID <= 0 {
+				return
+			}
+			if inst.cfg.IPConnections != nil && !inst.cfg.IPConnections.AllowPacketReply(userID, clientAddr.String()) {
+				return
+			}
 			writer := newSSRUDPResponseWriter(ssrd, clientAddr, uid)
 			_ = writer.WriteResponse(payload, source)
 		},

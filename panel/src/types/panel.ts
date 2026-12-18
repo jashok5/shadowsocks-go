@@ -94,6 +94,16 @@ export interface ATPStat {
   last_apply_unix: number
 }
 
+export interface NodeProtocolStat {
+  protocol: string
+  node_id: number
+  listen_address: string
+  listen_port: number
+  users: number
+  running: boolean
+  last_error?: string
+}
+
 export interface OverviewResponse {
   now_unix: number
   version: string
@@ -120,6 +130,8 @@ export interface OverviewResponse {
   ss_stats?: SSStat[]
   ssr_stats?: SSRStat[]
   atp_stats?: ATPStat
+  vless_stats?: NodeProtocolStat[]
+  hysteria2_stats?: NodeProtocolStat[]
 }
 
 export interface UserDetailResponse {

@@ -51,8 +51,12 @@ func NewDriver(name string, log *zap.Logger, tuning DriverTuning) (Driver, error
 		return NewSSDriverWithTuning(log, tuning), nil
 	case "ssr":
 		return NewSSRDriverWithTuning(log, tuning), nil
+	case "ss-auto":
+		return NewSSSSRDriver(log, tuning), nil
 	case "atp":
 		return NewATPDriver(log), nil
+	case "hy2":
+		return nil, fmt.Errorf("Hysteria2 runs through the node protocol registry")
 	default:
 		return nil, fmt.Errorf("unsupported runtime driver: %s", name)
 	}

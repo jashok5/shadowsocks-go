@@ -30,6 +30,16 @@ func (m *Manager) SetNodeLimit(mbps float64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.nodeMbps = mbps
+	for userID, limiter := range m.userLimiter {
+		effective := effectiveLimit(m.usersMbps[userID], m.nodeMbps)
+		if limiter != nil && effective > 0 {
+			limiter.SetLimitAt(time.Now(), rate.Limit(effective*125000))
+			m.userApplied[userID] = effective
+		} else if effective <= 0 {
+			delete(m.userLimiter, userID)
+			delete(m.userApplied, userID)
+		}
+	}
 }
 
 func (m *Manager) SetUserLimit(userID int32, mbps float64) {
@@ -39,8 +49,14 @@ func (m *Manager) SetUserLimit(userID int32, mbps float64) {
 		mbps = 0
 	}
 	m.usersMbps[userID] = mbps
-	delete(m.userLimiter, userID)
-	delete(m.userApplied, userID)
+	effective := effectiveLimit(mbps, m.nodeMbps)
+	if limiter := m.userLimiter[userID]; limiter != nil && effective > 0 {
+		limiter.SetLimitAt(time.Now(), rate.Limit(effective*125000))
+		m.userApplied[userID] = effective
+	} else if effective <= 0 {
+		delete(m.userLimiter, userID)
+		delete(m.userApplied, userID)
+	}
 }
 
 func (m *Manager) RemoveUser(userID int32) {
@@ -112,10 +128,7 @@ func newLimiterFromMbps(mbps float64) *rate.Limiter {
 	if bps <= 0 || math.IsNaN(bps) || math.IsInf(bps, 0) {
 		return nil
 	}
-	burst := max(int(bps), 4096)
-	if burst > 8*1024*1024 {
-		burst = 8 * 1024 * 1024
-	}
+	burst := min(max(int(bps), 4096), 8*1024*1024)
 	return rate.NewLimiter(rate.Limit(bps), burst)
 }
 

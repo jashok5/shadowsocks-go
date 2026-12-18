@@ -60,6 +60,7 @@ type Config struct {
 	Reporter         UsageReporter
 	Limiter          *limiter.Manager
 	ConnManager      *concurrency.Manager
+	AllowIP          func(userID int32, ip string, closeSession func()) (func(), error)
 	AuditEngine      *audit.Engine
 	EnableAuditBlock bool
 	ResumeTicketTTL  time.Duration
@@ -98,8 +99,9 @@ type Server struct {
 }
 
 type sessionControl struct {
-	cancel context.CancelFunc
-	conn   transport.Conn
+	cancel   context.CancelFunc
+	conn     transport.Conn
+	remoteIP string
 }
 
 func New(cfg Config, logger *zap.Logger, store *state.Store) (*Server, error) {
@@ -297,6 +299,33 @@ func (s *Server) KickUsers(userIDs []int32) int {
 	return len(controls)
 }
 
+func (s *Server) KickUserIPs(userIPs map[int32]map[string]struct{}) int {
+	controls := make([]sessionControl, 0)
+	s.sessionMu.Lock()
+	for userID, sessions := range s.userSessions {
+		blocked := userIPs[userID]
+		for sessionID, control := range sessions {
+			if _, exists := blocked[control.remoteIP]; exists {
+				controls = append(controls, control)
+				delete(sessions, sessionID)
+			}
+		}
+		if len(sessions) == 0 {
+			delete(s.userSessions, userID)
+		}
+	}
+	s.sessionMu.Unlock()
+	for _, control := range controls {
+		control.cancel()
+		_ = control.conn.Close()
+	}
+	return len(controls)
+}
+
+func (s *Server) SetAllowIP(allow func(int32, string, func()) (func(), error)) {
+	s.cfg.AllowIP = allow
+}
+
 func (s *Server) registerSession(userID int32, sessionID uint64, cancel context.CancelFunc, conn transport.Conn) {
 	if userID <= 0 || sessionID == 0 {
 		return
@@ -306,7 +335,11 @@ func (s *Server) registerSession(userID int32, sessionID uint64, cancel context.
 	if _, ok := s.userSessions[userID]; !ok {
 		s.userSessions[userID] = make(map[uint64]sessionControl)
 	}
-	s.userSessions[userID][sessionID] = sessionControl{cancel: cancel, conn: conn}
+	remoteIP := ""
+	if conn != nil {
+		remoteIP, _, _ = net.SplitHostPort(conn.RemoteAddr())
+	}
+	s.userSessions[userID][sessionID] = sessionControl{cancel: cancel, conn: conn, remoteIP: remoteIP}
 }
 
 func (s *Server) unregisterSession(userID int32, sessionID uint64) {
@@ -357,9 +390,19 @@ func (s *Server) serveConn(parent context.Context, conn transport.Conn) {
 		}
 		defer s.cfg.ConnManager.Leave(user.UserID)
 	}
-	if s.cfg.Reporter != nil {
-		host, _, splitErr := net.SplitHostPort(conn.RemoteAddr())
-		if splitErr == nil {
+	host, _, splitErr := net.SplitHostPort(conn.RemoteAddr())
+	if splitErr == nil {
+		if s.cfg.AllowIP != nil {
+			releaseIP, registerErr := s.cfg.AllowIP(user.UserID, host, func() {
+				sessionCancel()
+				_ = conn.Close()
+			})
+			if registerErr != nil {
+				return
+			}
+			defer releaseIP()
+		}
+		if s.cfg.Reporter != nil {
 			s.cfg.Reporter.AddAliveIP(user.UserID, host)
 		}
 	}

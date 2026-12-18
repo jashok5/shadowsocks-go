@@ -112,8 +112,15 @@ func (c *Client) GetNodes(ctx context.Context) ([]map[string]any, error) {
 }
 
 func (c *Client) PostUserTraffic(ctx context.Context, data []model.UserTraffic) error {
+	return c.PostUserTrafficReport(ctx, "", data)
+}
+
+func (c *Client) PostUserTrafficReport(ctx context.Context, reportID string, data []model.UserTraffic) error {
 	nodeID := c.getNodeID()
 	body := map[string]any{"data": data}
+	if reportID != "" {
+		body["report_id"] = reportID
+	}
 	params := map[string]string{"node_id": strconv.Itoa(nodeID)}
 	return c.post(ctx, "users/traffic", params, body)
 }

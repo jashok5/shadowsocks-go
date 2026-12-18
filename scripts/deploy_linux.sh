@@ -13,7 +13,7 @@ SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
 usage() {
   cat <<EOF
 用法:
-  sudo ./deploy_linux.sh [--node-id <id>] [--api-url <url>] [--api-token <token>] [--panel-token <token>] [--version <tag>]
+  sudo ./deploy_linux.sh [--node-id <id>] [--api-url <url>] [--api-token <token>] [--panel-token <token>] [--version <tag>] [--vless-reality-private-key <key>]
 
 参数:
   --node-id   节点 ID（数字）
@@ -21,6 +21,7 @@ usage() {
   --api-token API Token
   --panel-token Panel Token
   --version   指定发布版本标签（例如 v1.2.3，默认 latest）
+  --vless-reality-private-key VLESS REALITY 私钥（写入本机配置文件，参数可能留在 shell 历史）
   -h, --help  显示帮助
 
 说明:
@@ -83,6 +84,7 @@ API_URL="${API_URL:-}"
 API_TOKEN="${API_TOKEN:-}"
 PANEL_TOKEN="${PANEL_TOKEN:-}"
 RELEASE_TAG="${RELEASE_TAG:-latest}"
+VLESS_REALITY_PRIVATE_KEY="${VLESS_REALITY_PRIVATE_KEY:-}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -124,6 +126,14 @@ while [[ $# -gt 0 ]]; do
         exit 1
       fi
       RELEASE_TAG="$2"
+      shift 2
+      ;;
+    --vless-reality-private-key)
+      if [[ $# -lt 2 ]]; then
+        echo "--vless-reality-private-key 缺少参数"
+        exit 1
+      fi
+      VLESS_REALITY_PRIVATE_KEY="$2"
       shift 2
       ;;
     -h|--help)
@@ -270,8 +280,13 @@ chmod +x "$BIN_PATH"
 echo "下载 config.example.yaml..."
 download_text "$RAW_BASE_URL/configs/config.example.yaml" > "$CFG_PATH"
 
-export NODE_ID API_URL API_TOKEN PANEL_TOKEN
-"$YQ_BIN" eval '.node.id = env(NODE_ID) | .api.url = strenv(API_URL) | .api.token = strenv(API_TOKEN) | .panel.token = strenv(PANEL_TOKEN)' -i "$CFG_PATH"
+export NODE_ID API_URL API_TOKEN PANEL_TOKEN VLESS_REALITY_PRIVATE_KEY
+"$YQ_BIN" eval '.node.id = env(NODE_ID) | .api.url = strenv(API_URL) | .api.token = strenv(API_TOKEN) | .panel.token = strenv(PANEL_TOKEN) | (if strenv(VLESS_REALITY_PRIVATE_KEY) != "" then .vless.reality.private_key = strenv(VLESS_REALITY_PRIVATE_KEY) else . end)' -i "$CFG_PATH"
+chmod 0600 "$CFG_PATH"
+
+if [[ -n "$VLESS_REALITY_PRIVATE_KEY" ]]; then
+  echo "已将 VLESS REALITY 私钥写入 $CFG_PATH（权限 0600）"
+fi
 
 cat > "$SERVICE_FILE" <<EOF
 [Unit]

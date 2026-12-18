@@ -22,6 +22,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/jashok5/shadowsocks-go/internal/atp/panel"
+	"github.com/jashok5/shadowsocks-go/internal/certmanager"
 )
 
 const (
@@ -36,18 +37,7 @@ func BuildTLSConfig(cfg *Config, node panel.NodeInfo) (*tls.Config, error) {
 	if sni == "" {
 		return nil, fmt.Errorf("unable to derive tls sni from node server")
 	}
-	email, err := ensureACMEAccountEmail(defaultACMEEmailFile)
-	if err != nil {
-		return nil, err
-	}
-	manager := &autocert.Manager{
-		Prompt:     autocert.AcceptTOS,
-		Email:      email,
-		HostPolicy: autocert.HostWhitelist(sni),
-		Cache:      autocert.DirCache(defaultACMECacheDir),
-	}
-	tlsCfg := manager.TLSConfig()
-	tlsCfg.MinVersion = tls.VersionTLS13
+	tlsCfg := certmanager.Shared().TLSConfig(sni, "h2", "http/1.1")
 	_, transport := ParsePortAndTransportFromNode(node)
 	preferredALPN := preferredALPNByTransport(transport)
 	tlsCfg.NextProtos = prioritizeALPN(tlsCfg.NextProtos, preferredALPN)
@@ -244,26 +234,28 @@ func ReadCertificateCacheState(ctx context.Context, serverName string) (Certific
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	data, err := autocert.DirCache(defaultACMECacheDir).Get(ctx, serverName)
-	if err != nil {
-		if os.IsNotExist(err) || errors.Is(err, autocert.ErrCacheMiss) {
-			return CertificateCacheState{}, nil
+	var state CertificateCacheState
+	for _, key := range []string{serverName, serverName + "+rsa"} {
+		data, err := autocert.DirCache(defaultACMECacheDir).Get(ctx, key)
+		if err != nil {
+			if os.IsNotExist(err) || errors.Is(err, autocert.ErrCacheMiss) {
+				continue
+			}
+			return CertificateCacheState{}, fmt.Errorf("read certificate cache failed: %w", err)
 		}
-		return CertificateCacheState{}, fmt.Errorf("read certificate cache failed: %w", err)
+		pair, err := tls.X509KeyPair(data, data)
+		if err != nil {
+			return CertificateCacheState{}, fmt.Errorf("parse certificate cache failed: %w", err)
+		}
+		notAfter, err := certNotAfter(&pair)
+		if err != nil {
+			return CertificateCacheState{}, fmt.Errorf("parse cached certificate not_after failed: %w", err)
+		}
+		if !state.Exists || notAfter.After(state.NotAfter) {
+			state = CertificateCacheState{Exists: true, Expired: !notAfter.After(time.Now()), NotAfter: notAfter}
+		}
 	}
-	pair, err := tls.X509KeyPair(data, data)
-	if err != nil {
-		return CertificateCacheState{}, fmt.Errorf("parse certificate cache failed: %w", err)
-	}
-	notAfter, err := certNotAfter(&pair)
-	if err != nil {
-		return CertificateCacheState{}, fmt.Errorf("parse cached certificate not_after failed: %w", err)
-	}
-	return CertificateCacheState{
-		Exists:   true,
-		Expired:  !notAfter.After(time.Now()),
-		NotAfter: notAfter,
-	}, nil
+	return state, nil
 }
 
 func StartACMEChallengeListener(ctx context.Context, logger *zap.Logger, listen string, port int, baseTLS *tls.Config) error {
@@ -275,9 +267,9 @@ func StartACMEChallengeListener(ctx context.Context, logger *zap.Logger, listen 
 	if err != nil {
 		return fmt.Errorf("start acme tcp listener at %s: %w", addr, err)
 	}
-	tlsLn := tls.NewListener(rawLn, baseTLS.Clone())
+	_ = baseTLS
 	logger.Info("acme/camouflage tcp listener started", zap.String("addr", addr))
-	defer tlsLn.Close()
+	defer rawLn.Close()
 
 	body := `{"code":403,"message":"\u672a\u6388\u6743\u8bbf\u95ee"}`
 	server := &http.Server{
@@ -285,6 +277,10 @@ func StartACMEChallengeListener(ctx context.Context, logger *zap.Logger, listen 
 		WriteTimeout:      5 * time.Second,
 		IdleTimeout:       10 * time.Second,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasPrefix(r.URL.Path, "/.well-known/acme-challenge/") {
+				certmanager.Shared().HTTPHandler().ServeHTTP(w, r)
+				return
+			}
 			alpn := "unknown"
 			if r.TLS != nil {
 				if p := strings.TrimSpace(r.TLS.NegotiatedProtocol); p != "" {
@@ -331,7 +327,7 @@ func StartACMEChallengeListener(ctx context.Context, logger *zap.Logger, listen 
 		<-ctx.Done()
 		_ = server.Close()
 	}()
-	if err := server.Serve(tlsLn); err != nil && err != http.ErrServerClosed {
+	if err := server.Serve(rawLn); err != nil && err != http.ErrServerClosed {
 		return fmt.Errorf("acme tcp listener serve failed: %w", err)
 	}
 	return nil
@@ -413,6 +409,9 @@ func EnsureCertificateReady(ctx context.Context, logger *zap.Logger, tlsCfg *tls
 }
 
 func EnsureCertificateReadyWithRetry(ctx context.Context, logger *zap.Logger, tlsCfg *tls.Config, serverName string, timeout time.Duration, interval time.Duration) error {
+	if err := certmanager.Shared().EnsureHTTP01(); err != nil {
+		return err
+	}
 	if timeout <= 0 {
 		timeout = 90 * time.Second
 	}

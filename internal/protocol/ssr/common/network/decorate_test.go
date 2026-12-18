@@ -1,12 +1,80 @@
 package network
 
 import (
+	"bytes"
+	"io"
 	"net"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/jashok5/shadowsocks-go/internal/protocol/ssr/common/obfs"
+	"github.com/jashok5/shadowsocks-go/internal/protocol/ssr/utils/binaryx"
 )
+
+func TestSharedSSRHandshakeUsesClientUID(t *testing.T) {
+	const method, protocol, password = "chacha20-ietf", "auth_aes128_md5", "listener-pass"
+	for _, tc := range []struct {
+		name, param string
+		accepted    bool
+	}{
+		{name: "personal credential", param: "10:client-pass", accepted: true},
+		{name: "listener UID", param: "20:listener-pass"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clientConn, serverConn := net.Pipe()
+			defer clientConn.Close()
+			defer serverConn.Close()
+			deadline := time.Now().Add(2 * time.Second)
+			_ = clientConn.SetDeadline(deadline)
+			_ = serverConn.SetDeadline(deadline)
+			client, err := NewShadowsocksRDecorate(NewRequestWithTCP(clientConn), "tls1.2_ticket_auth", method, password,
+				protocol, "", tc.param, "", 11538, true, 0, nil, obfs.NewObfsAuthChainData(protocol))
+			if err != nil {
+				t.Fatal(err)
+			}
+			users := map[string]string{string(binaryx.LEUint32ToBytes(10)): "client-pass"}
+			server, err := NewShadowsocksRDecorate(NewRequestWithTCP(serverConn), "tls1.2_ticket_auth", method, password,
+				protocol, "", "", "", 11538, false, 1, users, obfs.NewObfsAuthChainData(protocol))
+			if err != nil {
+				t.Fatal(err)
+			}
+			target := []byte{1, 127, 0, 0, 1, 0, 80}
+			payload, err := client.protocol.ClientPreEncrypt(target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wire, err := client.encryptor.Encrypt(payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			hello, err := client.obfs.ClientEncode(wire)
+			if err != nil {
+				t.Fatal(err)
+			}
+			finish, err := client.obfs.ClientEncode(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			go func() { _, _ = io.Copy(io.Discard, clientConn) }()
+			go func() {
+				if _, err := clientConn.Write(hello); err == nil {
+					_, _ = clientConn.Write(finish)
+				}
+			}()
+			got := make([]byte, len(target))
+			_, err = io.ReadFull(server, got)
+			if tc.accepted {
+				if err != nil || !bytes.Equal(got, target) || server.UID != 10 {
+					t.Fatalf("target=%v uid=%d err=%v", got, server.UID, err)
+				}
+			} else if err == nil || server.UID != 0 {
+				t.Fatalf("listener UID passed client authentication: uid=%d err=%v", server.UID, err)
+			}
+		})
+	}
+}
 
 func TestNewShadowsocksRDecorateRequiresObfsService(t *testing.T) {
 	_, err := NewShadowsocksRDecorate(nil, "", "", "", "", "", "", "", 0, false, 0, nil, nil)

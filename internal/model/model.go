@@ -17,20 +17,24 @@ type NodeInfo struct {
 }
 
 type User struct {
-	ID            int     `json:"id"`
-	UUID          string  `json:"uuid"`
-	Port          int     `json:"port"`
-	Passwd        string  `json:"passwd"`
-	Method        string  `json:"method"`
-	Protocol      string  `json:"protocol"`
-	ProtocolParam string  `json:"protocol_param"`
-	Obfs          string  `json:"obfs"`
-	ObfsParam     string  `json:"obfs_param"`
-	ForbiddenIP   string  `json:"forbidden_ip"`
-	ForbiddenPort string  `json:"forbidden_port"`
-	NodeSpeed     float64 `json:"node_speedlimit"`
-	NodeConnector int     `json:"node_connector"`
-	IsMultiUser   int     `json:"is_multi_user"`
+	ID             int     `json:"id"`
+	UUID           string  `json:"uuid"`
+	Port           int     `json:"port"`
+	Passwd         string  `json:"passwd"`
+	Method         string  `json:"method"`
+	Protocol       string  `json:"protocol"`
+	ProtocolParam  string  `json:"protocol_param"`
+	Obfs           string  `json:"obfs"`
+	ObfsParam      string  `json:"obfs_param"`
+	ForbiddenIP    string  `json:"forbidden_ip"`
+	ForbiddenPort  string  `json:"forbidden_port"`
+	NodeSpeed      float64 `json:"node_speedlimit"`
+	NodeConnector  int     `json:"node_connector"`
+	DisconnectIP   string  `json:"disconnect_ip"`
+	IsMultiUser    int     `json:"is_multi_user"`
+	Upload         int64   `json:"u"`
+	Download       int64   `json:"d"`
+	TransferEnable int64   `json:"transfer_enable"`
 }
 
 type DetectRule struct {

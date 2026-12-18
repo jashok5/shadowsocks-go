@@ -28,7 +28,6 @@ var (
 	atpBuildTLSConfig                = atpInit.BuildTLSConfig
 	atpEnsureCertificateReadyWithTry = atpInit.EnsureCertificateReadyWithRetry
 	atpReadCertificateCacheState     = atpInit.ReadCertificateCacheState
-	atpStartACMEChallengeListener    = atpInit.StartACMEChallengeListener
 	atpStartCertificateMaintenance   = atpInit.StartCertificateMaintenance
 )
 
@@ -65,6 +64,7 @@ type ATPDriver struct {
 	lastRestartAt time.Time
 	minRestartGap time.Duration
 	certNotAfter  time.Time
+	lastConfig    *ATPConfig
 }
 
 type ATPRuntimeStat struct {
@@ -132,12 +132,23 @@ func (d *ATPDriver) ApplyATP(ctx context.Context, cfg ATPConfig) error {
 	prevPort := d.port
 	prevTransport := d.transport
 	prevSNI := d.tlsSNI
+	prevUsersByID := make(map[int32]struct{}, len(d.usersByID))
+	for uid := range d.usersByID {
+		prevUsersByID[uid] = struct{}{}
+	}
+	prevNodeLimit := float64(0)
+	if d.lastConfig != nil {
+		prevNodeLimit = d.lastConfig.NodeInfo.NodeSpeedLimit
+	}
 
 	d.minRestartGap = max(cfg.RestartDebounce, 0)
 	if d.limiter == nil {
 		d.limiter = atpLimiter.NewManager()
 	}
 	d.applyNodeAndUsersLocked(cfg)
+	previousConfig := d.lastConfig
+	configCopy := cfg
+	d.lastConfig = &configCopy
 	d.applyRulesLocked(cfg.Rules)
 	d.updateStoreLocked(cfg)
 	d.lastApplyAt = time.Now()
@@ -182,10 +193,14 @@ func (d *ATPDriver) ApplyATP(ctx context.Context, cfg ATPConfig) error {
 
 	tlsCfg, err := atpBuildTLSConfig(&atpInit.Config{}, panelNode)
 	if err != nil {
+		d.restorePolicyLocked(prevUsersByID, prevNodeLimit)
+		d.lastConfig = previousConfig
 		return err
 	}
 	cacheState, err := atpReadCertificateCacheState(ctx, sni)
 	if err != nil {
+		d.restorePolicyLocked(prevUsersByID, prevNodeLimit)
+		d.lastConfig = previousConfig
 		return err
 	}
 	certReadyTimeout := cfg.CertReadyTimeout
@@ -196,39 +211,14 @@ func (d *ATPDriver) ApplyATP(ctx context.Context, cfg ATPConfig) error {
 	if certRetryGap <= 0 {
 		certRetryGap = 3 * time.Second
 	}
-	needChallenge := !cacheState.Exists || cacheState.Expired
-	if needChallenge {
-		reason := "missing"
-		if cacheState.Expired {
-			reason = "expired"
-		}
-		d.log.Info("atp certificate challenge listener start", zap.String("listen", listen), zap.Int("port", resolvedPort), zap.String("sni", sni), zap.String("reason", reason))
-		challengeCtx, cancelChallenge := context.WithCancel(context.Background())
-		challengeErrCh := make(chan error, 1)
-		go func() {
-			challengeErrCh <- atpStartACMEChallengeListener(challengeCtx, d.log, listen, resolvedPort, tlsCfg)
-			close(challengeErrCh)
-		}()
-		time.Sleep(200 * time.Millisecond)
-		err = atpEnsureCertificateReadyWithTry(ctx, d.log, tlsCfg, sni, certReadyTimeout, certRetryGap)
-		cancelChallenge()
-		select {
-		case challengeErr, ok := <-challengeErrCh:
-			if ok && challengeErr != nil && !errors.Is(challengeErr, context.Canceled) {
-				d.log.Warn("atp certificate challenge listener stopped with error", zap.Error(challengeErr), zap.String("sni", sni))
-			}
-		case <-time.After(2 * time.Second):
-			d.log.Warn("atp certificate challenge listener stop timeout", zap.String("sni", sni))
-		}
-		if err != nil {
-			d.log.Warn("atp certificate prepare failed, keeping current proxy", zap.Error(err), zap.String("sni", sni))
-			d.logHealthLocked(prevUsers, prevRules, prevListen, prevPort, prevTransport, prevSNI)
-			return err
-		}
-		if notAfter, cacheErr := atpReadCertificateCacheState(ctx, sni); cacheErr == nil && notAfter.Exists {
-			d.certNotAfter = notAfter.NotAfter
-		}
-	} else {
+	if err = atpEnsureCertificateReadyWithTry(ctx, d.log, tlsCfg, sni, certReadyTimeout, certRetryGap); err != nil {
+		d.restorePolicyLocked(prevUsersByID, prevNodeLimit)
+		d.lastConfig = previousConfig
+		d.log.Warn("atp certificate prepare failed, keeping current proxy", zap.Error(err), zap.String("sni", sni))
+		d.logHealthLocked(prevUsers, prevRules, prevListen, prevPort, prevTransport, prevSNI)
+		return err
+	}
+	if cacheState.Exists && !cacheState.Expired {
 		d.certNotAfter = cacheState.NotAfter
 		d.log.Info("atp certificate cache valid", zap.String("sni", sni), zap.Time("not_after", cacheState.NotAfter), zap.Duration("remaining", time.Until(cacheState.NotAfter)))
 	}
@@ -237,6 +227,8 @@ func (d *ATPDriver) ApplyATP(ctx context.Context, cfg ATPConfig) error {
 	}
 
 	if err = d.restartProxyLocked(listen, resolvedPort, resolvedTransport, sni, tlsCfg, cfg); err != nil {
+		d.restorePolicyLocked(prevUsersByID, prevNodeLimit)
+		d.lastConfig = previousConfig
 		return err
 	}
 
@@ -250,6 +242,39 @@ func (d *ATPDriver) ApplyATP(ctx context.Context, cfg ATPConfig) error {
 	)
 	d.logHealthLocked(prevUsers, prevRules, prevListen, prevPort, prevTransport, prevSNI)
 	return nil
+}
+
+func (d *ATPDriver) restorePolicyLocked(users map[int32]struct{}, nodeLimit float64) {
+	d.limiter.SetNodeLimit(nodeLimit)
+	for uid := range d.usersByID {
+		if _, exists := users[uid]; !exists {
+			d.limiter.RemoveUser(uid)
+			d.connMgr.SetLimit(uid, 0)
+		}
+	}
+	d.usersByID = users
+	for uid := range users {
+		previousLimit := float64(0)
+		if d.lastConfig != nil {
+			for _, user := range d.lastConfig.Users {
+				if int32(user.ID) == uid {
+					previousLimit = user.NodeSpeed
+					break
+				}
+			}
+		}
+		d.limiter.SetUserLimit(uid, previousLimit)
+		previousConnLimit := 0
+		if d.lastConfig != nil {
+			for _, user := range d.lastConfig.Users {
+				if int32(user.ID) == uid {
+					previousConnLimit = d.lastConfig.MaxConnsPerUser
+					break
+				}
+			}
+		}
+		d.connMgr.SetLimit(uid, previousConnLimit)
+	}
 }
 
 func (d *ATPDriver) Stats() ATPRuntimeStat {
@@ -395,10 +420,7 @@ func (d *ATPDriver) applyNodeAndUsersLocked(cfg ATPConfig) {
 			mbps = 0
 		}
 		d.limiter.SetUserLimit(uid, mbps)
-		connLimit := user.NodeConnector
-		if connLimit <= 0 {
-			connLimit = cfg.MaxConnsPerUser
-		}
+		connLimit := cfg.MaxConnsPerUser
 		d.connMgr.SetLimit(uid, connLimit)
 	}
 	for uid := range d.usersByID {
@@ -452,6 +474,7 @@ func (d *ATPDriver) updateStoreLocked(cfg ATPConfig) {
 			Password:       pwd,
 			NodeSpeedLimit: user.NodeSpeed,
 			NodeConnector:  user.NodeConnector,
+			DisconnectIP:   user.DisconnectIP,
 		}
 		usersByID[uid] = policy
 		usersByToken[token] = append(usersByToken[token], policy)
@@ -491,6 +514,12 @@ func (d *ATPDriver) restartProxyLocked(listen string, port int, transport, sni s
 		Reporter:         d.usage,
 		Limiter:          d.limiter,
 		ConnManager:      d.connMgr,
+		AllowIP: func(userID int32, ip string, closeSession func()) (func(), error) {
+			if cfg.IPConnections == nil {
+				return func() {}, nil
+			}
+			return cfg.IPConnections.Register(int(userID), ip, closeSession)
+		},
 		AuditEngine:      d.audit,
 		EnableAuditBlock: cfg.EnableAuditBlock,
 		ResumeTicketTTL:  cfg.ResumeTicketTTL,

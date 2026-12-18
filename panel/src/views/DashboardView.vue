@@ -125,6 +125,13 @@
           </n-card>
         </n-grid-item>
       </n-grid>
+      <n-grid v-if="protocolStats.length" :cols="24" :x-gap="12" :y-gap="12" responsive="screen">
+        <n-grid-item :span="24">
+          <n-card title="VLESS / Hysteria2 节点运行状态" size="small">
+            <n-data-table :columns="protocolColumns" :data="protocolStats" size="small" :bordered="false" />
+          </n-card>
+        </n-grid-item>
+      </n-grid>
     </main>
 
     <user-detail-drawer v-model:show="showDetail" :user="userDetail" :loading="dashboard.detailLoading" />
@@ -148,7 +155,7 @@ import {
 import { useAuthStore } from '../stores/auth'
 import { useDashboardStore } from '../stores/dashboard'
 import { formatBytes, formatDateTime, formatDuration, formatNumber } from '../utils/format'
-import type { ATPStat, SSStat, SSRStat, UserOverview } from '../types/panel'
+import type { ATPStat, NodeProtocolStat, SSStat, SSRStat, UserOverview } from '../types/panel'
 import KpiTiles from '../components/dashboard/KpiTiles.vue'
 import UserDetailDrawer from '../components/dashboard/UserDetailDrawer.vue'
 import LogsTerminalModal from '../components/logs/LogsTerminalModal.vue'
@@ -231,6 +238,15 @@ const atpStat = computed<ATPStat | null>(() => data.value?.atp_stats || null)
 const showSSCard = computed(() => (data.value?.driver || '').toLowerCase() === 'ss')
 const showSSRCard = computed(() => (data.value?.driver || '').toLowerCase() === 'ssr')
 const showATPCard = computed(() => (data.value?.driver || '').toLowerCase() === 'atp')
+const protocolStats = computed<NodeProtocolStat[]>(() => [...(data.value?.vless_stats || []), ...(data.value?.hysteria2_stats || [])])
+const protocolColumns: DataTableColumns<NodeProtocolStat> = [
+  { title: '协议', key: 'protocol' },
+  { title: '节点 ID', key: 'node_id' },
+  { title: '监听地址', key: 'listen_address', render: (row) => `${row.listen_address}:${row.listen_port}` },
+  { title: '用户策略数', key: 'users' },
+  { title: '状态', key: 'running', render: (row) => h(NTag, { type: row.running ? 'success' : 'error', size: 'small' }, { default: () => row.running ? '运行中' : '未运行' }) },
+  { title: '最近错误', key: 'last_error', render: (row) => row.last_error || '-' },
+]
 
 const atpLastApplyText = computed(() => {
   if (!atpStat.value || !atpStat.value.last_apply_unix) return '-'

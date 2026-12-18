@@ -47,7 +47,7 @@ tasks:
     cmds:
       - bun run --cwd panel build
       - mkdir -p {{.OUT_DIR}}
-      - CGO_ENABLED=0 go build -tags panel_embed -trimpath -ldflags "{{.LDFLAGS}}" -o {{.OUT}} .
+      - CGO_ENABLED=0 go build -tags panel_embed,with_utls -trimpath -ldflags "{{.LDFLAGS}}" -o {{.OUT}} .
       - |
         TARGET_GOOS="${GOOS:-$(go env GOOS)}"
         if [ "$TARGET_GOOS" = "darwin" ]; then
@@ -62,7 +62,7 @@ tasks:
     cmds:
       - bun run --cwd panel build
       - mkdir -p {{.OUT_DIR}}
-      - CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -tags panel_embed -trimpath -ldflags "{{.LDFLAGS}}" -o {{.OUT}} .
+      - CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -tags panel_embed,with_utls -trimpath -ldflags "{{.LDFLAGS}}" -o {{.OUT}} .
       - upx {{.OUT}}
 
   build:gox:
@@ -71,7 +71,7 @@ tasks:
     cmds:
       - bun run --cwd panel build
       - mkdir -p {{.OUT_DIR}}
-      - CGO_ENABLED=0 gox -os="{{.GOX_OSES}}" -arch="{{.GOX_ARCHES}}" -tags panel_embed -trimpath -ldflags "{{.LDFLAGS}}" -output "{{.GOX_OUT}}" .
+      - CGO_ENABLED=0 gox -os="{{.GOX_OSES}}" -arch="{{.GOX_ARCHES}}" -tags panel_embed,with_utls -trimpath -ldflags "{{.LDFLAGS}}" -output "{{.GOX_OUT}}" .
       - |
         for file in {{.OUT_DIR}}/{{.APP_NAME}}_*; do
           if [ ! -f "$file" ]; then
@@ -88,7 +88,7 @@ tasks:
   test:
     desc: 运行测试
     cmds:
-      - go test ./...
+      - go test -tags with_utls ./...
 
   clean:
     desc: 清理构建产物
