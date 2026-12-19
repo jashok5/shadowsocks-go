@@ -3,7 +3,7 @@ package main
 import "fmt"
 
 var (
-	version   = "v0.2.0"
+	version   = "v0.2.1"
 	commit    = "unknown"
 	buildTime = "unknown"
 )
