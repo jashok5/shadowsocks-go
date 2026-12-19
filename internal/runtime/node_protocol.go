@@ -805,7 +805,7 @@ func validateNodeProtocolConfig(config NodeProtocolConfig) error {
 	if config.LegacyInput == nil && strings.TrimSpace(config.ListenAddress) == "" {
 		return fmt.Errorf("node protocol listen address is required")
 	}
-	if config.Sort == 15 || config.Sort == 17 {
+	if config.Sort == 15 || config.Sort == 17 || config.Sort == AnyTLSSort {
 		mode := strings.ToLower(strings.TrimSpace(config.TLSMode))
 		if mode != "" && mode != "tls" && mode != "reality" {
 			return fmt.Errorf("unsupported node protocol TLS mode=%q", config.TLSMode)
@@ -822,7 +822,7 @@ func validateNodeProtocolConfig(config NodeProtocolConfig) error {
 			return fmt.Errorf("Reality is only supported by VLESS")
 		}
 		if config.LegacyInput == nil && mode != "reality" && config.RealityPrivateKey == "" && config.TLSCertFile == "" && config.TLSACMEDomain == "" {
-			return fmt.Errorf("VLESS/Hysteria2 listener requires TLS certificate and key or VLESS Reality configuration")
+			return fmt.Errorf("VLESS/Hysteria2/AnyTLS listener requires TLS certificate and key or VLESS Reality configuration")
 		}
 		if config.LegacyInput == nil && config.Sort == 17 && config.RealityPrivateKey != "" {
 			return fmt.Errorf("Reality is not supported by Hysteria2")

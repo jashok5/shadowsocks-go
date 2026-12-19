@@ -86,7 +86,7 @@ func BuildUpdater(cfg config.Config, log *zap.Logger, configPath string) (*updat
 
 func BuildRuntime(cfg config.Config, resolvedDriver string, log *zap.Logger) (runtime.Manager, error) {
 	managerDriver := resolvedDriver
-	if strings.EqualFold(strings.TrimSpace(managerDriver), "hy2") || strings.EqualFold(strings.TrimSpace(managerDriver), "vless") {
+	if strings.EqualFold(strings.TrimSpace(managerDriver), "hy2") || strings.EqualFold(strings.TrimSpace(managerDriver), "vless") || strings.EqualFold(strings.TrimSpace(managerDriver), "anytls") {
 		managerDriver = "mock"
 	}
 	drv, err := runtime.NewDriver(managerDriver, log, runtime.DriverTuning{
@@ -105,6 +105,9 @@ func BuildRuntime(cfg config.Config, resolvedDriver string, log *zap.Logger) (ru
 		return nil, err
 	}
 	if err := protocols.RegisterConcrete(runtime.Hysteria2Sort, runtime.NewHysteria2Driver); err != nil {
+		return nil, err
+	}
+	if err := protocols.RegisterConcrete(runtime.AnyTLSSort, runtime.NewAnyTLSDriver); err != nil {
 		return nil, err
 	}
 	if err := manager.SetNodeProtocolRegistry(protocols); err != nil {

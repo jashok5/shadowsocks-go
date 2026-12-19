@@ -1,11 +1,12 @@
 module github.com/jashok5/shadowsocks-go
 
-go 1.26.4
+go 1.27
 
 require (
+	github.com/anytls/sing-anytls v0.0.13
 	github.com/apernet/hysteria/core/v2 v2.14.1
 	github.com/apernet/hysteria/extras/v2 v2.14.1
-	github.com/coder/websocket v1.8.16
+	github.com/coder/websocket v1.8.17
 	github.com/metacubex/utls v1.9.0-alpha.1
 	github.com/pkg/errors v0.9.1
 	github.com/quic-go/quic-go v0.66.0
@@ -43,8 +44,7 @@ require (
 	github.com/stretchr/testify v1.12.1 // indirect
 	github.com/subosito/gotenv v1.6.0 // indirect
 	go.uber.org/multierr v1.11.0 // indirect
-	golang.org/x/exp v0.0.0-20261216152054-b7a3c825e62f // indirect
+	golang.org/x/exp v0.0.0-20261218190411-d2ce13eaf1d9 // indirect
 	golang.org/x/sys v0.51.0 // indirect
 	golang.org/x/text v0.45.0 // indirect
 )
-

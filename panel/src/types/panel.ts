@@ -132,6 +132,7 @@ export interface OverviewResponse {
   atp_stats?: ATPStat
   vless_stats?: NodeProtocolStat[]
   hysteria2_stats?: NodeProtocolStat[]
+  anytls_stats?: NodeProtocolStat[]
 }
 
 export interface UserDetailResponse {

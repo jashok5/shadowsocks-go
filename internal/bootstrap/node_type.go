@@ -62,6 +62,12 @@ func ResolveRuntimeDriver(ctx context.Context, cfg config.Config, apiClient *api
 		} else if driver != "hy2" {
 			return "", nodeInfo, fmt.Errorf("runtime driver %q does not support node sort=%d", driver, nodeInfo.Sort)
 		}
+	case 18:
+		if driver == "auto" {
+			resolved = "anytls"
+		} else if driver != "anytls" {
+			return "", nodeInfo, fmt.Errorf("runtime driver %q does not support node sort=%d", driver, nodeInfo.Sort)
+		}
 	default:
 		return "", nodeInfo, fmt.Errorf("unsupported node sort=%d for runtime driver %q", nodeInfo.Sort, driver)
 	}

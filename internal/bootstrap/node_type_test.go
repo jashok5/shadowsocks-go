@@ -40,14 +40,14 @@ func TestResolveRuntimeDriverRejectsUnsupportedSort(t *testing.T) {
 	}
 }
 
-func TestBuildRuntimeRegistersVLESSAndHysteria2(t *testing.T) {
+func TestBuildRuntimeRegistersVLESSHysteria2AndAnyTLS(t *testing.T) {
 	manager, err := BuildRuntime(config.Config{}, "vless", zap.NewNop())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer manager.Stop(context.Background())
 
-	for _, sort := range []int{15, 17} {
+	for _, sort := range []int{15, 17, 18} {
 		if err := manager.Sync(context.Background(), runtime.SyncInput{NodeID: 1, NodeInfo: model.NodeInfo{Sort: sort}}); err == nil {
 			t.Fatalf("expected sort %d config validation to fail for empty node data, proving it reached registered protocol", sort)
 		} else if strings.Contains(err.Error(), "unsupported node protocol sort") {
@@ -76,7 +76,7 @@ func TestResolveRuntimeDriverRejectsMismatchedExplicitDriver(t *testing.T) {
 }
 
 func TestResolveRuntimeDriverMapsSupportedLegacySorts(t *testing.T) {
-	for sort, want := range map[int]string{0: "ss-auto", 11: "ssr", 12: "ssr", 13: "ssr", 14: "ssr", 15: "vless", 16: "atp", 17: "hy2"} {
+	for sort, want := range map[int]string{0: "ss-auto", 11: "ssr", 12: "ssr", 13: "ssr", 14: "ssr", 15: "vless", 16: "atp", 17: "hy2", 18: "anytls"} {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write([]byte(`{"ret":1,"data":{"sort":` + strconv.Itoa(sort) + `}}`))
 		}))

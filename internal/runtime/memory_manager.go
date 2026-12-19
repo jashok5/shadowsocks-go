@@ -105,10 +105,14 @@ func nodeProtocolConfig(in SyncInput, localRealityPrivateKey ...string) (NodePro
 		if transport == "tls" {
 			transport, tlsMode = "tcp", "tls"
 		}
-	} else if in.NodeInfo.Sort == 17 && len(parts) > 1 && !strings.Contains(parts[1], "=") {
+	} else if (in.NodeInfo.Sort == 17 || in.NodeInfo.Sort == 18) && len(parts) > 1 && !strings.Contains(parts[1], "=") {
 		parsed, err := strconv.Atoi(parts[1])
 		if err != nil {
-			return NodeProtocolConfig{}, fmt.Errorf("invalid Hysteria2 listen port: %w", err)
+			protocol := "Hysteria2"
+			if in.NodeInfo.Sort == AnyTLSSort {
+				protocol = "AnyTLS"
+			}
+			return NodeProtocolConfig{}, fmt.Errorf("invalid %s listen port: %w", protocol, err)
 		}
 		port = parsed
 	} else if value := parameters["port"]; value != "" {
@@ -143,7 +147,7 @@ func nodeProtocolConfig(in SyncInput, localRealityPrivateKey ...string) (NodePro
 	if value := parameters["host"]; value != "" {
 		realityServerName = value
 	}
-	if tlsACMEDomain == "" && (in.NodeInfo.Sort == 15 || in.NodeInfo.Sort == 17) && !strings.EqualFold(tlsMode, "reality") && tlsCertFile == "" {
+	if tlsACMEDomain == "" && (in.NodeInfo.Sort == 15 || in.NodeInfo.Sort == 17 || in.NodeInfo.Sort == 18) && !strings.EqualFold(tlsMode, "reality") && tlsCertFile == "" {
 		tlsACMEDomain = realityServerName
 	}
 	if value := parameters["shortId"]; value != "" {
@@ -151,6 +155,9 @@ func nodeProtocolConfig(in SyncInput, localRealityPrivateKey ...string) (NodePro
 	}
 	if value := parameters["serviceName"]; value != "" {
 		serviceName = value
+	}
+	if in.NodeInfo.Sort == AnyTLSSort {
+		tlsMode = "tls"
 	}
 	if len(localRealityPrivateKey) > 0 && strings.EqualFold(tlsMode, "reality") {
 		realityPrivateKey = localRealityPrivateKey[0]
@@ -171,9 +178,15 @@ func nodeProtocolConfig(in SyncInput, localRealityPrivateKey ...string) (NodePro
 			continue
 		}
 		credential := user.UUID
-		if in.NodeInfo.Sort == 15 || in.NodeInfo.Sort == 17 {
+		if in.NodeInfo.Sort == 15 || in.NodeInfo.Sort == 17 || in.NodeInfo.Sort == 18 {
 			if credential == "" {
-				return NodeProtocolConfig{}, fmt.Errorf("VLESS user credential is empty: user_id=%d", user.ID)
+				protocol := "VLESS"
+				if in.NodeInfo.Sort == 17 {
+					protocol = "Hysteria2"
+				} else if in.NodeInfo.Sort == AnyTLSSort {
+					protocol = "AnyTLS"
+				}
+				return NodeProtocolConfig{}, fmt.Errorf("%s user credential is empty: user_id=%d", protocol, user.ID)
 			}
 		} else if credential == "" {
 			credential = user.Passwd
@@ -435,7 +448,7 @@ func (m *MemoryManager) syncLegacy(ctx context.Context, in SyncInput) error {
 }
 
 func isNodeProtocolSort(sort int) bool {
-	return sort == 15 || sort == 17
+	return sort == 15 || sort == 17 || sort == 18
 }
 
 func isLegacyNodeProtocolSort(sort int) bool {

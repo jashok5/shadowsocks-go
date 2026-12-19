@@ -238,7 +238,7 @@ const atpStat = computed<ATPStat | null>(() => data.value?.atp_stats || null)
 const showSSCard = computed(() => (data.value?.driver || '').toLowerCase() === 'ss')
 const showSSRCard = computed(() => (data.value?.driver || '').toLowerCase() === 'ssr')
 const showATPCard = computed(() => (data.value?.driver || '').toLowerCase() === 'atp')
-const protocolStats = computed<NodeProtocolStat[]>(() => [...(data.value?.vless_stats || []), ...(data.value?.hysteria2_stats || [])])
+const protocolStats = computed<NodeProtocolStat[]>(() => [...(data.value?.vless_stats || []), ...(data.value?.hysteria2_stats || []), ...(data.value?.anytls_stats || [])])
 const protocolColumns: DataTableColumns<NodeProtocolStat> = [
   { title: '协议', key: 'protocol' },
   { title: '节点 ID', key: 'node_id' },

@@ -74,6 +74,7 @@ type OverviewResponse struct {
 	ATPStats       *runtime.ATPRuntimeStat    `json:"atp_stats,omitempty"`
 	VLESSStats     []NodeProtocolStat         `json:"vless_stats,omitempty"`
 	Hysteria2Stats []NodeProtocolStat         `json:"hysteria2_stats,omitempty"`
+	AnyTLSStats    []NodeProtocolStat         `json:"anytls_stats,omitempty"`
 }
 
 type NodeProtocolStat struct {
@@ -458,10 +459,14 @@ func (s *Server) buildOverview(snap runtime.Snapshot) OverviewResponse {
 		case runtime.Hysteria2Sort:
 			stat.Protocol = "Hysteria2"
 			resp.Hysteria2Stats = append(resp.Hysteria2Stats, stat)
+		case runtime.AnyTLSSort:
+			stat.Protocol = "AnyTLS"
+			resp.AnyTLSStats = append(resp.AnyTLSStats, stat)
 		}
 	}
 	sort.Slice(resp.VLESSStats, func(i, j int) bool { return resp.VLESSStats[i].NodeID < resp.VLESSStats[j].NodeID })
 	sort.Slice(resp.Hysteria2Stats, func(i, j int) bool { return resp.Hysteria2Stats[i].NodeID < resp.Hysteria2Stats[j].NodeID })
+	sort.Slice(resp.AnyTLSStats, func(i, j int) bool { return resp.AnyTLSStats[i].NodeID < resp.AnyTLSStats[j].NodeID })
 
 	return resp
 }

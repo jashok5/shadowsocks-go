@@ -14,15 +14,15 @@
     "echarts": "^6.1.0",
     "naive-ui": "^2.45.3",
     "pinia": "^4.1.1",
-    "vue": "^3.5.47",
+    "vue": "^3.5.48",
     "vue-echarts": "^8.4.0",
-    "vue-router": "^5.7.2"
+    "vue-router": "^5.7.6"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.3.5",
     "@types/node": "^26.6.12",
     "@vicons/ionicons5": "^0.13.0",
-    "@vitejs/plugin-vue": "^6.1.1",
+    "@vitejs/plugin-vue": "^6.1.2",
     "@vue/tsconfig": "^0.9.1",
     "tailwindcss": "^4.3.5",
     "typescript": "^6.0.3",

@@ -92,6 +92,26 @@ func TestProtocolManagerRoutesSyncInputAndSnapshot(t *testing.T) {
 	}
 }
 
+func TestNodeProtocolConfigMapsAnyTLSConnection(t *testing.T) {
+	config, err := nodeProtocolConfig(SyncInput{
+		NodeID: 8,
+		NodeInfo: model.NodeInfo{
+			Sort:   AnyTLSSort,
+			Server: "anytls.example;port=8443|host=tls.example",
+		},
+		Users: []model.User{{ID: 12, UUID: "anytls-uuid", NodeConnector: 2}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if config.Sort != AnyTLSSort || config.ListenPort != 8443 || config.TLSMode != "tls" || config.TLSACMEDomain != "tls.example" || config.Transport != "tcp" {
+		t.Fatalf("unexpected AnyTLS config: %+v", config)
+	}
+	if len(config.Users) != 1 || config.Users[0].Credential != "anytls-uuid" || config.Users[0].MaxConnections != 2 {
+		t.Fatalf("unexpected AnyTLS user config: %+v", config.Users)
+	}
+}
+
 func TestMemoryManagerRejectsUnregisteredNodeProtocolSort(t *testing.T) {
 	manager := NewMemoryManagerWithDriver(zap.NewNop(), NewMockDriver(), 1)
 	if err := manager.SetNodeProtocolRegistry(NewNodeProtocolRegistry()); err != nil {
