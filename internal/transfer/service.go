@@ -81,7 +81,6 @@ func NewService(cfg config.Config, configPath string, log *zap.Logger, client *a
 		svc.trafficOutboxErr = err
 	} else {
 		svc.trafficOutbox = outbox
-		svc.lastTraffic = outbox.state.LastTraffic
 	}
 	return svc
 }
@@ -499,8 +498,12 @@ func (s *Service) pushTraffic(ctx context.Context, current map[int]model.PortTra
 		return fmt.Errorf("traffic outbox unavailable: %w", s.trafficOutboxErr)
 	}
 	if s.trafficOutbox != nil && s.trafficOutbox.state.Pending != nil {
+		recoveredPending := s.trafficOutbox.recoveredPending
 		if err := s.deliverTrafficReport(ctx); err != nil {
 			return err
+		}
+		if recoveredPending {
+			return nil
 		}
 	}
 	if len(userCurrent) > 0 {
@@ -527,6 +530,10 @@ func (s *Service) pushTraffic(ctx context.Context, current map[int]model.PortTra
 			if du < 0 || dd < 0 {
 				du = now.Upload
 				dd = now.Download
+				if du == 0 && dd == 0 {
+					nextTraffic[key] = now
+					continue
+				}
 			}
 			if du == 0 && dd == 0 {
 				continue
@@ -575,6 +582,10 @@ func (s *Service) pushTraffic(ctx context.Context, current map[int]model.PortTra
 		if du < 0 || dd < 0 {
 			du = now.Upload
 			dd = now.Download
+			if du == 0 && dd == 0 {
+				nextTraffic[port] = now
+				continue
+			}
 		}
 		if du == 0 && dd == 0 {
 			continue
@@ -625,13 +636,20 @@ func (s *Service) deliverTrafficReport(ctx context.Context) error {
 		return err
 	}
 	previous := s.trafficOutbox.state
-	s.trafficOutbox.state.LastTraffic = mergeTrafficCursors(previous.LastTraffic, report.Cursors)
+	previousRecoveredPending := s.trafficOutbox.recoveredPending
+	if !s.trafficOutbox.recoveredPending {
+		if s.lastTraffic == nil {
+			s.lastTraffic = make(map[int]model.PortTransfer)
+		}
+		maps.Copy(s.lastTraffic, report.Cursors)
+	}
 	s.trafficOutbox.state.Pending = nil
-	if err := s.trafficOutbox.save(); err != nil {
+	if err := os.Remove(s.trafficOutbox.path); err != nil && !os.IsNotExist(err) {
 		s.trafficOutbox.state = previous
+		s.trafficOutbox.recoveredPending = previousRecoveredPending
 		return fmt.Errorf("persist acknowledged traffic report: %w", err)
 	}
-	s.lastTraffic = s.trafficOutbox.state.LastTraffic
+	s.trafficOutbox.recoveredPending = false
 	return nil
 }
 
@@ -639,19 +657,11 @@ func (s *Service) commitTrafficCursors(cursors map[int]model.PortTransfer) error
 	if len(cursors) == 0 {
 		return nil
 	}
-	if s.trafficOutbox != nil {
-		next := mergeTrafficCursors(s.lastTraffic, cursors)
-		previous := s.trafficOutbox.state.LastTraffic
-		s.trafficOutbox.state.LastTraffic = next
-		if err := s.trafficOutbox.save(); err != nil {
-			s.trafficOutbox.state.LastTraffic = previous
-			return fmt.Errorf("persist traffic cursors: %w", err)
-		}
-		s.lastTraffic = next
-		return nil
-	}
 	if s.trafficOutboxErr != nil {
 		return fmt.Errorf("traffic outbox unavailable: %w", s.trafficOutboxErr)
+	}
+	if s.lastTraffic == nil {
+		s.lastTraffic = make(map[int]model.PortTransfer)
 	}
 	maps.Copy(s.lastTraffic, cursors)
 	return nil
@@ -663,13 +673,12 @@ func cloneTrafficCursors(cursors map[int]model.PortTransfer) map[int]model.PortT
 	return copy
 }
 
-func mergeTrafficCursors(current, updates map[int]model.PortTransfer) map[int]model.PortTransfer {
-	merged := cloneTrafficCursors(current)
-	maps.Copy(merged, updates)
-	return merged
-}
-
-func (s *Service) pruneLastTraffic(map[int]struct{}) {
+func (s *Service) pruneLastTraffic(activeKeys map[int]struct{}) {
+	for key := range s.lastTraffic {
+		if _, active := activeKeys[key]; !active {
+			delete(s.lastTraffic, key)
+		}
+	}
 }
 
 func (s *Service) uptimeText() string {

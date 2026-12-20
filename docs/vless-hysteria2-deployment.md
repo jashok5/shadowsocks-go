@@ -56,4 +56,12 @@ journalctl -u shadowsocks-node -f
 | Hysteria2，无混淆或 Salamander | TCP 80 | 节点配置 UDP/QUIC 端口 |
 | VLESS Reality | 不申请证书 | 节点配置 TCP 端口 |
 
-端口跳跃、Gecko 混淆等矩阵中仍未验收的模式不因证书能力扩展而自动获得部署支持。
+### Hysteria2 端口跳跃
+
+管理员编辑表单中的 `server_ports` 只填写一个端口范围，例如 `20000-20100`。启用端口跳跃后不需要填写固定 `port`；node-go 只为范围内每个 UDP 端口创建监听 socket，并按请求到达的 socket 回发 QUIC 数据。node-go 仍兼容旧配置中的逗号分隔端口列表。sing-box 使用 `server_ports` 和可选 `hop_interval`，Shadowrocket 使用同一端口列表；客户端端口跳跃间隔至少为 5 秒，留空时 sing-box 默认 30 秒。
+
+必须在云安全组和主机防火墙开放整个 UDP 端口范围。node-go 不会改写 iptables/nftables 规则，也不做端口 DNAT。范围内任一端口被其他进程占用时，整个 listener 启动/切换失败并保留旧 listener。配置范围最多 4096 个 UDP 端口。
+
+`keep_alive_period` 是 sing-box 客户端 QUIC `keep_alive_period`，只影响客户端空闲连接保活，不是节点端心跳；node-go 当前使用 core 默认 QUIC keepalive 行为。Shadowrocket 分享 URI 使用 Hysteria2 端口列表格式，但该 URI 不携带 sing-box 专用的 `hop_interval` 和 `keep_alive_period` 参数。
+
+端口跳跃、Gecko 混淆等模式仍需实际发布客户端和公网网络环境互通验收后，才可视为生产验收完成。

@@ -3,11 +3,13 @@ package runtime
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"maps"
 	"math"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -48,7 +50,7 @@ func NewHysteria2Driver() NodeProtocolDriver { return &Hysteria2Driver{} }
 func (d *Hysteria2Driver) Sort() int { return Hysteria2Sort }
 
 func (*Hysteria2Driver) RequiresListenerReplacement(previous, next NodeProtocolConfig) bool {
-	return previous.ListenAddress != next.ListenAddress || previous.ListenPort != next.ListenPort || previous.TLSCertFile != next.TLSCertFile || previous.TLSKeyFile != next.TLSKeyFile || previous.ObfsType != next.ObfsType || previous.ObfsPassword != next.ObfsPassword
+	return previous.ListenAddress != next.ListenAddress || previous.ListenPort != next.ListenPort || !slices.Equal(previous.ListenPorts, next.ListenPorts) || previous.TLSCertFile != next.TLSCertFile || previous.TLSKeyFile != next.TLSKeyFile || previous.ObfsType != next.ObfsType || previous.ObfsPassword != next.ObfsPassword
 }
 
 func (d *Hysteria2Driver) Validate(config NodeProtocolConfig) error {
@@ -126,16 +128,31 @@ func newHysteria2Server(ctx context.Context, config NodeProtocolConfig, driver *
 			return nil, nil, nil, nil, fmt.Errorf("prepare Hysteria2 ACME certificate: %w", err)
 		}
 	}
-	address := net.JoinHostPort(config.ListenAddress, strconv.Itoa(config.ListenPort))
-	packet, err := net.ListenPacket("udp", address)
-	if err != nil {
-		return nil, nil, nil, nil, fmt.Errorf("listen for Hysteria2 on %s: %w", address, err)
+	ports := config.ListenPorts
+	if len(ports) == 0 {
+		ports = []int{config.ListenPort}
 	}
-	if config.ObfsType == "salamander" {
-		packet, err = obfs.WrapPacketConnSalamander(packet, []byte(config.ObfsPassword))
-		if err != nil {
-			return nil, nil, nil, nil, fmt.Errorf("configure Hysteria2 Salamander: %w", errorsJoinClose(packet, err))
+	listeners := make([]net.PacketConn, 0, len(ports))
+	for _, port := range ports {
+		address := net.JoinHostPort(config.ListenAddress, strconv.Itoa(port))
+		packet, listenErr := net.ListenPacket("udp", address)
+		if listenErr != nil {
+			_ = closePacketListeners(listeners)
+			return nil, nil, nil, nil, fmt.Errorf("listen for Hysteria2 on %s: %w", address, listenErr)
 		}
+		if config.ObfsType == "salamander" {
+			packet, listenErr = obfs.WrapPacketConnSalamander(packet, []byte(config.ObfsPassword))
+			if listenErr != nil {
+				_ = packet.Close()
+				_ = closePacketListeners(listeners)
+				return nil, nil, nil, nil, fmt.Errorf("configure Hysteria2 Salamander: %w", listenErr)
+			}
+		}
+		listeners = append(listeners, packet)
+	}
+	packet := listeners[0]
+	if len(listeners) > 1 {
+		packet = newMultiPacketConn(listeners)
 	}
 	users, err := hysteriaUsers(config.Users)
 	if err != nil {
@@ -171,6 +188,14 @@ func newHysteria2Server(ctx context.Context, config NodeProtocolConfig, driver *
 		return nil, nil, nil, nil, errorsJoinClose(packet, fmt.Errorf("create Hysteria2 server: %w", err))
 	}
 	return h, packet, users, auth, nil
+}
+
+func closePacketListeners(listeners []net.PacketConn) error {
+	var result error
+	for _, listener := range listeners {
+		result = errors.Join(result, listener.Close())
+	}
+	return result
 }
 
 func errorsJoinClose(conn net.PacketConn, err error) error {
@@ -365,7 +390,7 @@ func (d *Hysteria2Driver) Apply(_ context.Context, config NodeProtocolConfig) er
 	if err := d.Validate(config); err != nil {
 		return err
 	}
-	if config.ListenAddress == d.config.ListenAddress && config.ListenPort == d.config.ListenPort && config.ObfsType == d.config.ObfsType && config.ObfsPassword == d.config.ObfsPassword && config.TLSCertFile == d.config.TLSCertFile && config.TLSKeyFile == d.config.TLSKeyFile {
+	if config.ListenAddress == d.config.ListenAddress && config.ListenPort == d.config.ListenPort && slices.Equal(config.ListenPorts, d.config.ListenPorts) && config.ObfsType == d.config.ObfsType && config.ObfsPassword == d.config.ObfsPassword && config.TLSCertFile == d.config.TLSCertFile && config.TLSKeyFile == d.config.TLSKeyFile {
 		users, err := hysteriaUsers(config.Users)
 		if err != nil {
 			return err

@@ -9,6 +9,7 @@ import (
 	"maps"
 	"math"
 	"net"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -22,6 +23,7 @@ type NodeProtocolConfig struct {
 	Sort              int
 	ListenAddress     string
 	ListenPort        int
+	ListenPorts       []int
 	TLSMode           string
 	TLSCertFile       string
 	TLSKeyFile        string
@@ -214,13 +216,13 @@ func (r *NodeProtocolRouter) Apply(ctx context.Context, config NodeProtocolConfi
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	manager := r.instances[config.NodeID]
-	previousPort := 0
+	var previousPorts []int
 	if manager != nil {
-		previousPort = manager.config.ListenPort
+		previousPorts = protocolListenPorts(manager.config)
 	}
-	if config.ListenPort > 0 {
-		if owner, exists := r.ports[config.ListenPort]; exists && owner != config.NodeID {
-			return fmt.Errorf("node protocol listen port=%d is already assigned to node_id=%d", config.ListenPort, owner)
+	for _, port := range protocolListenPorts(config) {
+		if owner, exists := r.ports[port]; exists && owner != config.NodeID {
+			return fmt.Errorf("node protocol listen port=%d is already assigned to node_id=%d", port, owner)
 		}
 	}
 	if manager == nil {
@@ -233,14 +235,26 @@ func (r *NodeProtocolRouter) Apply(ctx context.Context, config NodeProtocolConfi
 	if err := manager.Apply(ctx, config); err != nil {
 		return err
 	}
-	if previousPort > 0 && previousPort != config.ListenPort {
-		delete(r.ports, previousPort)
+	for _, port := range previousPorts {
+		if !slices.Contains(protocolListenPorts(config), port) {
+			delete(r.ports, port)
+		}
 	}
-	if config.ListenPort > 0 {
-		r.ports[config.ListenPort] = config.NodeID
+	for _, port := range protocolListenPorts(config) {
+		r.ports[port] = config.NodeID
 	}
 	r.instances[config.NodeID] = manager
 	return nil
+}
+
+func protocolListenPorts(config NodeProtocolConfig) []int {
+	if len(config.ListenPorts) == 0 {
+		if config.ListenPort > 0 {
+			return []int{config.ListenPort}
+		}
+		return nil
+	}
+	return append([]int(nil), config.ListenPorts...)
 }
 
 func (r *NodeProtocolRouter) Remove(ctx context.Context, nodeID int) error {
@@ -253,8 +267,8 @@ func (r *NodeProtocolRouter) Remove(ctx context.Context, nodeID int) error {
 	if err := manager.Stop(ctx); err != nil {
 		return err
 	}
-	if manager.config.ListenPort > 0 {
-		delete(r.ports, manager.config.ListenPort)
+	for _, port := range protocolListenPorts(manager.config) {
+		delete(r.ports, port)
 	}
 	delete(r.instances, nodeID)
 	return nil
@@ -270,8 +284,8 @@ func (r *NodeProtocolRouter) RemoveOtherNodes(ctx context.Context, keepNodeID in
 		if err := manager.Stop(ctx); err != nil {
 			return fmt.Errorf("stop stale node protocol node_id=%d: %w", nodeID, err)
 		}
-		if manager.config.ListenPort > 0 {
-			delete(r.ports, manager.config.ListenPort)
+		for _, port := range protocolListenPorts(manager.config) {
+			delete(r.ports, port)
 		}
 		delete(r.instances, nodeID)
 	}
@@ -311,8 +325,8 @@ func (r *NodeProtocolRouter) Stop(ctx context.Context) error {
 		if err := manager.Stop(ctx); err != nil {
 			return fmt.Errorf("stop node protocol node_id=%d: %w", nodeID, err)
 		}
-		if manager.config.ListenPort > 0 {
-			delete(r.ports, manager.config.ListenPort)
+		for _, port := range protocolListenPorts(manager.config) {
+			delete(r.ports, port)
 		}
 		delete(r.instances, nodeID)
 	}
@@ -799,8 +813,19 @@ func validateNodeProtocolConfig(config NodeProtocolConfig) error {
 	if config.NodeID <= 0 {
 		return fmt.Errorf("node protocol node ID must be positive")
 	}
-	if config.LegacyInput == nil && (config.ListenPort < 1 || config.ListenPort > 65535) {
+	if config.LegacyInput == nil && !(config.Sort == Hysteria2Sort && len(config.ListenPorts) > 0) && (config.ListenPort < 1 || config.ListenPort > 65535) {
 		return fmt.Errorf("node protocol listen port must be between 1 and 65535")
+	}
+	if len(config.ListenPorts) > 0 && config.Sort != Hysteria2Sort {
+		return fmt.Errorf("listen port ranges are only supported by Hysteria2")
+	}
+	if len(config.ListenPorts) > 4096 {
+		return fmt.Errorf("node protocol listen port list exceeds 4096 ports")
+	}
+	for _, port := range config.ListenPorts {
+		if port < 1 || port > 65535 {
+			return fmt.Errorf("node protocol listen port must be between 1 and 65535")
+		}
 	}
 	if config.LegacyInput == nil && strings.TrimSpace(config.ListenAddress) == "" {
 		return fmt.Errorf("node protocol listen address is required")
@@ -895,6 +920,7 @@ func validateNodeProtocolConfig(config NodeProtocolConfig) error {
 }
 
 func cloneNodeProtocolConfig(config NodeProtocolConfig) NodeProtocolConfig {
+	config.ListenPorts = append([]int(nil), config.ListenPorts...)
 	config.Users = append([]ProtocolUser(nil), config.Users...)
 	if config.LegacyInput != nil {
 		input := *config.LegacyInput
@@ -915,6 +941,7 @@ func nodeProtocolFingerprint(config NodeProtocolConfig) string {
 		Sort              int
 		ListenAddress     string
 		ListenPort        int
+		ListenPorts       []int
 		TLSMode           string
 		TLSCertFile       string
 		TLSKeyFile        string
@@ -934,7 +961,7 @@ func nodeProtocolFingerprint(config NodeProtocolConfig) string {
 		NodeSpeedLimit    float64
 		Users             []ProtocolUser
 		LegacyInput       *SyncInput
-	}{config.NodeID, config.Sort, config.ListenAddress, config.ListenPort, config.TLSMode, config.TLSCertFile, config.TLSKeyFile, config.TLSACMEDomain, config.RealityPrivateKey, config.RealityServerName, config.RealityServer, config.RealityPort, config.RealityShortID, config.Transport, config.TransportPath, config.ServiceName, config.Flow, config.PacketEncoding, config.ObfsType, config.ObfsPassword, config.NodeSpeedLimit, users, config.LegacyInput}
+	}{config.NodeID, config.Sort, config.ListenAddress, config.ListenPort, config.ListenPorts, config.TLSMode, config.TLSCertFile, config.TLSKeyFile, config.TLSACMEDomain, config.RealityPrivateKey, config.RealityServerName, config.RealityServer, config.RealityPort, config.RealityShortID, config.Transport, config.TransportPath, config.ServiceName, config.Flow, config.PacketEncoding, config.ObfsType, config.ObfsPassword, config.NodeSpeedLimit, users, config.LegacyInput}
 	encoded, _ := json.Marshal(state)
 	sum := sha256.Sum256(encoded)
 	return hex.EncodeToString(sum[:])

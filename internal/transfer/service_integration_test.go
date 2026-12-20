@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -129,7 +130,7 @@ func TestPushTrafficRetainsPendingReportWhenPostFails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	svc := &Service{api: client, log: zap.NewNop(), lastTraffic: outbox.state.LastTraffic, trafficOutbox: outbox}
+	svc := &Service{api: client, log: zap.NewNop(), trafficOutbox: outbox}
 	current := map[int]model.PortTransfer{1001: {Upload: 120, Download: 240}}
 
 	if err := svc.pushTraffic(context.Background(), nil, current, nil); err == nil {
@@ -137,6 +138,9 @@ func TestPushTrafficRetainsPendingReportWhenPostFails(t *testing.T) {
 	}
 	if got := outbox.state.Pending; got == nil || got.ID == "" {
 		t.Fatal("failed post did not retain its pending report")
+	}
+	if got := svc.lastTraffic[-1001]; got != (model.PortTransfer{}) {
+		t.Fatalf("failed post advanced in-memory cursor: %+v", got)
 	}
 	if err := svc.pushTraffic(context.Background(), nil, current, nil); err != nil {
 		t.Fatalf("retry traffic post failed: %v", err)
@@ -173,7 +177,7 @@ func TestPushTrafficTreatsMissingCounterBaselineAsRestartedCounter(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	service := &Service{api: client, log: zap.NewNop(), lastTraffic: outbox.state.LastTraffic, trafficOutbox: outbox}
+	service := &Service{api: client, log: zap.NewNop(), trafficOutbox: outbox}
 	if err := service.pushTraffic(context.Background(), nil, map[int]model.PortTransfer{1001: {Upload: 7, Download: 11}}, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -225,7 +229,7 @@ func TestTrafficOutboxReusesReportAfterResponseLossAndRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	current := map[int]model.PortTransfer{1001: {Upload: 120, Download: 240}}
-	svc := &Service{api: client, log: zap.NewNop(), lastTraffic: outbox.state.LastTraffic, trafficOutbox: outbox}
+	svc := &Service{api: client, log: zap.NewNop(), trafficOutbox: outbox}
 	if err := svc.pushTraffic(context.Background(), nil, current, nil); err == nil {
 		t.Fatal("expected response loss to fail the first request")
 	}
@@ -241,17 +245,23 @@ func TestTrafficOutboxReusesReportAfterResponseLossAndRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	restarted := &Service{api: client, log: zap.NewNop(), lastTraffic: recovered.state.LastTraffic, trafficOutbox: recovered}
+	restarted := &Service{api: client, log: zap.NewNop(), trafficOutbox: recovered}
 	if err := restarted.pushTraffic(context.Background(), nil, current, nil); err != nil {
 		t.Fatal(err)
 	}
 	if recovered.state.Pending != nil {
 		t.Fatal("acknowledged report remained pending")
 	}
+	if len(restarted.lastTraffic) != 0 {
+		t.Fatalf("recovered cursor was reused after restart: %+v", restarted.lastTraffic)
+	}
+	if err := restarted.pushTraffic(context.Background(), nil, current, nil); err != nil {
+		t.Fatal(err)
+	}
 	mu.Lock()
 	defer mu.Unlock()
-	if len(requests) != 2 {
-		t.Fatalf("expected exactly two attempts, got %d", len(requests))
+	if len(requests) != 3 {
+		t.Fatalf("expected retry plus a new process report, got %d requests", len(requests))
 	}
 	if requests[0].ReportID != requests[1].ReportID || requests[0].ReportID != firstID {
 		t.Fatalf("retry changed report ID: %q vs %q", requests[0].ReportID, requests[1].ReportID)
@@ -259,6 +269,54 @@ func TestTrafficOutboxReusesReportAfterResponseLossAndRestart(t *testing.T) {
 	secondPayload, _ := json.Marshal(requests[1].Data)
 	if string(firstPayload) != string(secondPayload) {
 		t.Fatalf("retry changed payload: %s vs %s", firstPayload, secondPayload)
+	}
+	if requests[2].ReportID == firstID || len(requests[2].Data) != 1 || requests[2].Data[0] != (model.UserTraffic{UserID: 1001, U: 120, D: 240}) {
+		t.Fatalf("new process did not report its counter from zero: %+v", requests[2])
+	}
+}
+
+func TestTrafficOutboxPersistsPendingReportWithoutCursors(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "traffic-outbox.json")
+	outbox, err := newTrafficOutbox(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outbox.state.Pending = &trafficReport{
+		ID:      "550e8400-e29b-41d4-a716-446655440000",
+		Payload: []model.UserTraffic{{UserID: 1001, U: 12, D: 34}},
+		Cursors: map[int]model.PortTransfer{-1001: {Upload: 12, Download: 34}},
+	}
+	if err := outbox.save(); err != nil {
+		t.Fatal(err)
+	}
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var persisted map[string]json.RawMessage
+	if err := json.Unmarshal(data, &persisted); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := persisted["last_traffic"]; exists {
+		t.Fatalf("persisted outbox contains in-memory traffic cursors: %s", data)
+	}
+	if _, exists := persisted["pending"]; !exists {
+		t.Fatalf("persisted outbox is missing pending report: %s", data)
+	}
+}
+
+func TestPruneLastTrafficRemovesInactiveUserCursors(t *testing.T) {
+	service := &Service{lastTraffic: map[int]model.PortTransfer{
+		-1001: {Upload: 10},
+		-1002: {Upload: 20},
+	}}
+	service.pruneLastTraffic(map[int]struct{}{-1001: {}})
+	if _, exists := service.lastTraffic[-1002]; exists {
+		t.Fatalf("inactive user cursor was retained: %+v", service.lastTraffic)
+	}
+	if got := service.lastTraffic[-1001]; got.Upload != 10 {
+		t.Fatalf("active user cursor was removed: %+v", got)
 	}
 }
 

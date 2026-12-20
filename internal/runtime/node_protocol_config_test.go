@@ -24,6 +24,37 @@ func TestNodeProtocolConfigParsesListenerParametersAcrossSections(t *testing.T) 
 	}
 }
 
+func TestNodeProtocolConfigParsesHysteriaPortHopping(t *testing.T) {
+	config, err := nodeProtocolConfig(SyncInput{
+		NodeID:   9,
+		NodeInfo: model.NodeInfo{Sort: Hysteria2Sort, Server: "edge.example;port=20000|server_ports=20000-20002,21000|host=edge.example"},
+		Users:    []model.User{{ID: 23, UUID: "user-uuid"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []int{20000, 20001, 20002, 21000}
+	if len(config.ListenPorts) != len(want) {
+		t.Fatalf("unexpected Hysteria2 listener ports: %v", config.ListenPorts)
+	}
+	for index := range want {
+		if config.ListenPorts[index] != want[index] {
+			t.Fatalf("unexpected Hysteria2 listener ports: %v", config.ListenPorts)
+		}
+	}
+	if _, err := parseHysteriaPorts("100-5000"); err == nil {
+		t.Fatal("expected excessive Hysteria2 port range to be rejected")
+	}
+}
+
+func TestProtocolListenPortsDoesNotAddHysteriaDefaultPort(t *testing.T) {
+	config := NodeProtocolConfig{Sort: Hysteria2Sort, ListenPort: 443, ListenPorts: []int{20000, 20001}}
+	ports := protocolListenPorts(config)
+	if len(ports) != 2 || ports[0] != 20000 || ports[1] != 20001 {
+		t.Fatalf("unexpected Hysteria2 listener ports: %v", ports)
+	}
+}
+
 func TestNodeProtocolConfigParsesServiceNameAndRealityTarget(t *testing.T) {
 	config, err := nodeProtocolConfig(SyncInput{
 		NodeID:   9,

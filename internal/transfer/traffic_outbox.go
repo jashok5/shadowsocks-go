@@ -14,21 +14,21 @@ import (
 type trafficReport struct {
 	ID      string                     `json:"id"`
 	Payload []model.UserTraffic        `json:"payload"`
-	Cursors map[int]model.PortTransfer `json:"cursors"`
+	Cursors map[int]model.PortTransfer `json:"-"`
 }
 
 type trafficOutboxState struct {
-	LastTraffic map[int]model.PortTransfer `json:"last_traffic"`
-	Pending     *trafficReport             `json:"pending,omitempty"`
+	Pending *trafficReport `json:"pending,omitempty"`
 }
 
 type trafficOutbox struct {
-	path  string
-	state trafficOutboxState
+	path             string
+	state            trafficOutboxState
+	recoveredPending bool
 }
 
 func newTrafficOutbox(path string) (*trafficOutbox, error) {
-	outbox := &trafficOutbox{path: path, state: trafficOutboxState{LastTraffic: make(map[int]model.PortTransfer)}}
+	outbox := &trafficOutbox{path: path}
 	data, err := os.ReadFile(path)
 	if err != nil && !os.IsNotExist(err) {
 		return nil, err
@@ -38,8 +38,11 @@ func newTrafficOutbox(path string) (*trafficOutbox, error) {
 			return nil, fmt.Errorf("decode traffic outbox: %w", err)
 		}
 	}
-	if outbox.state.LastTraffic == nil {
-		outbox.state.LastTraffic = make(map[int]model.PortTransfer)
+	outbox.recoveredPending = outbox.state.Pending != nil
+	if !outbox.recoveredPending && err == nil {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return nil, fmt.Errorf("remove acknowledged traffic outbox: %w", err)
+		}
 	}
 	return outbox, nil
 }

@@ -89,6 +89,7 @@ func nodeProtocolConfig(in SyncInput, localRealityPrivateKey ...string) (NodePro
 	}
 	var tlsCertFile, tlsKeyFile, tlsACMEDomain, realityPrivateKey, realityServerName, realityShortID, realityTarget, packetEncoding, tlsMode string
 	var obfsType, obfsPassword string
+	var hysteriaPorts string
 	transport, transportPath, serviceName, flow := "tcp", "", "", ""
 	if in.NodeInfo.Sort == 15 && len(parts) > 1 && !strings.Contains(parts[1], "=") {
 		parsed, err := strconv.Atoi(parts[1])
@@ -139,6 +140,7 @@ func nodeProtocolConfig(in SyncInput, localRealityPrivateKey ...string) (NodePro
 		if parameters["obfs_type"] != "" {
 			obfsType = strings.ToLower(parameters["obfs_type"])
 		}
+		hysteriaPorts = parameters["server_ports"]
 		transport = strings.ToLower(parameters["transport"])
 		if transport == "" {
 			transport = "quic"
@@ -173,6 +175,16 @@ func nodeProtocolConfig(in SyncInput, localRealityPrivateKey ...string) (NodePro
 		realityServer = realityTarget
 	}
 	config := NodeProtocolConfig{NodeID: in.NodeID, Sort: in.NodeInfo.Sort, ListenAddress: address, ListenPort: port, NodeSpeedLimit: in.NodeInfo.NodeSpeedLimit, TLSMode: tlsMode, TLSCertFile: tlsCertFile, TLSKeyFile: tlsKeyFile, TLSACMEDomain: tlsACMEDomain, RealityPrivateKey: realityPrivateKey, RealityServerName: realityServerName, RealityServer: realityServer, RealityShortID: realityShortID, Transport: transport, TransportPath: transportPath, ServiceName: serviceName, Flow: flow, PacketEncoding: packetEncoding, ObfsType: obfsType, ObfsPassword: obfsPassword}
+	if in.NodeInfo.Sort == Hysteria2Sort && hysteriaPorts != "" {
+		ports, err := parseHysteriaPorts(hysteriaPorts)
+		if err != nil {
+			return NodeProtocolConfig{}, err
+		}
+		config.ListenPorts = ports
+		if port == 0 {
+			config.ListenPort = ports[0]
+		}
+	}
 	for _, user := range in.Users {
 		if user.ID <= 0 {
 			continue
@@ -199,6 +211,39 @@ func nodeProtocolConfig(in SyncInput, localRealityPrivateKey ...string) (NodePro
 		})
 	}
 	return config, nil
+}
+
+func parseHysteriaPorts(value string) ([]int, error) {
+	ports := make([]int, 0)
+	for _, item := range strings.Split(value, ",") {
+		if item == "" {
+			return nil, fmt.Errorf("invalid Hysteria2 port range %q", item)
+		}
+		bounds := strings.Split(item, "-")
+		if len(bounds) > 2 {
+			return nil, fmt.Errorf("invalid Hysteria2 port range %q", item)
+		}
+		start, err := strconv.Atoi(bounds[0])
+		if err != nil || start < 1 || start > 65535 {
+			return nil, fmt.Errorf("invalid Hysteria2 port range %q", item)
+		}
+		end := start
+		if len(bounds) == 2 {
+			end, err = strconv.Atoi(bounds[1])
+			if err != nil || end < start || end > 65535 || end-start > 4096 {
+				return nil, fmt.Errorf("invalid or excessive Hysteria2 port range %q", item)
+			}
+		}
+		for port := start; port <= end; port++ {
+			if !slices.Contains(ports, port) {
+				ports = append(ports, port)
+			}
+		}
+	}
+	if len(ports) > 4096 {
+		return nil, fmt.Errorf("Hysteria2 port list exceeds 4096 ports")
+	}
+	return ports, nil
 }
 
 func legacyNodeProtocolConfig(in SyncInput) (NodeProtocolConfig, error) {
