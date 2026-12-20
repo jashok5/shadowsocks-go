@@ -93,7 +93,7 @@ func makeRealityConfig(config NodeProtocolConfig) (*utls.RealityConfig, error) {
 	}
 	var shortID [8]byte
 	copy(shortID[:], shortBytes)
-	return &utls.RealityConfig{Type: "tcp", Dest: target, ServerNames: map[string]bool{config.RealityServerName: true}, PrivateKey: privateKey, ShortIds: map[[8]byte]bool{shortID: true}, Config: utls.Config{SessionTicketsDisabled: true}, DialContext: realityTargetDialer(config)}, nil
+	return &utls.RealityConfig{Type: "tcp", Dest: target, ServerNames: map[string]bool{config.RealityServerName: true}, PrivateKey: privateKey, ShortIds: map[[8]byte]bool{shortID: true}, SessionTicketsDisabled: true, DialContext: realityTargetDialer(config)}, nil
 }
 
 func realityTargetDialer(config NodeProtocolConfig) func(context.Context, string, string) (net.Conn, error) {

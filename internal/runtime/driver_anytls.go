@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net"
 	"strconv"
@@ -153,9 +154,7 @@ func (d *AnyTLSDriver) Start(ctx context.Context, config NodeProtocolConfig) err
 	d.trafficMu.Lock()
 	d.traffic = make(map[int]ProtocolTraffic)
 	d.base = make(map[int]ProtocolTraffic)
-	for id, traffic := range config.Traffic {
-		d.base[id] = traffic
-	}
+	maps.Copy(d.base, config.Traffic)
 	d.trafficMu.Unlock()
 	d.sessionMu.Lock()
 	d.sessions = make(map[int]map[uint64]*anyTLSSession)

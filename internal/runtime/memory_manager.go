@@ -215,7 +215,7 @@ func nodeProtocolConfig(in SyncInput, localRealityPrivateKey ...string) (NodePro
 
 func parseHysteriaPorts(value string) ([]int, error) {
 	ports := make([]int, 0)
-	for _, item := range strings.Split(value, ",") {
+	for item := range strings.SplitSeq(value, ",") {
 		if item == "" {
 			return nil, fmt.Errorf("invalid Hysteria2 port range %q", item)
 		}
