@@ -7,7 +7,7 @@ import (
 	"net"
 	"sync"
 
-	"github.com/quic-go/quic-go"
+	"github.com/apernet/quic-go"
 )
 
 type vlessQUICListener struct {

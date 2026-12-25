@@ -76,7 +76,7 @@ type UsageReporter interface {
 	AddUpload(userID int32, n int)
 	AddDownload(userID int32, n int)
 	AddAliveIP(userID int32, ip string)
-	AddDetectLog(userID, listID int32)
+	AddDetectLog(userID int32, listID int64)
 }
 
 type Server struct {

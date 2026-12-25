@@ -60,7 +60,7 @@ type AliveIPRequest struct {
 }
 
 type DetectRule struct {
-	ID    int32  `json:"id"`
+	ID    int64  `json:"id"`
 	Name  string `json:"name"`
 	Text  string `json:"text"`
 	Regex string `json:"regex"`
@@ -74,7 +74,7 @@ type DetectRulesResponse struct {
 
 type DetectLogRecord struct {
 	UserID int32 `json:"user_id"`
-	ListID int32 `json:"list_id"`
+	ListID int64 `json:"list_id"`
 }
 
 type DetectLogRequest struct {

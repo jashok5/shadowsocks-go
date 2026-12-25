@@ -8,7 +8,7 @@ import (
 )
 
 type Rule struct {
-	ID    int32
+	ID    int64
 	Name  string
 	Text  string
 	Regex string
@@ -16,7 +16,7 @@ type Rule struct {
 }
 
 type compiledRule struct {
-	id       int32
+	id       int64
 	ruleType int
 	text     string
 	re       *regexp.Regexp
@@ -67,11 +67,11 @@ func (e *Engine) Update(raw []Rule) UpdateStats {
 	return stats
 }
 
-func (e *Engine) Match(target Target) []int32 {
+func (e *Engine) Match(target Target) []int64 {
 	h := normalizeHost(target.Host)
 	p := strings.ToLower(strings.TrimSpace(target.Protocol))
 	rules := e.rules.Load().([]compiledRule)
-	hits := make([]int32, 0, 2)
+	hits := make([]int64, 0, 2)
 	for _, rule := range rules {
 		switch rule.ruleType {
 		case 1:

@@ -21,7 +21,7 @@ type Collector struct {
 
 type DetectRecord struct {
 	UserID int32
-	ListID int32
+	ListID int64
 }
 
 func NewCollector() *Collector {
@@ -92,12 +92,12 @@ func (c *Collector) FlushAliveIP() map[int32][]string {
 	return out
 }
 
-func (c *Collector) AddDetectLog(userID, listID int32) {
+func (c *Collector) AddDetectLog(userID int32, listID int64) {
 	if userID <= 0 || listID <= 0 {
 		return
 	}
 	now := time.Now()
-	key := strconv.FormatInt(int64(userID), 10) + ":" + strconv.FormatInt(int64(listID), 10)
+	key := strconv.FormatInt(int64(userID), 10) + ":" + strconv.FormatInt(listID, 10)
 	c.mu.Lock()
 	if exp, ok := c.dedupe[key]; ok && exp.After(now) {
 		c.mu.Unlock()

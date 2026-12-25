@@ -445,7 +445,7 @@ func (d *ATPDriver) applyRulesLocked(rules []model.DetectRule) {
 	items := make([]atpAudit.Rule, 0, len(rules))
 	for _, rule := range rules {
 		items = append(items, atpAudit.Rule{
-			ID:    int32(rule.ID),
+			ID:    int64(rule.ID),
 			Regex: strings.TrimSpace(rule.Regex),
 			Type:  rule.Type,
 		})

@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	atpAudit "github.com/jashok5/shadowsocks-go/internal/atp/audit"
 	atpInit "github.com/jashok5/shadowsocks-go/internal/atp/initialize"
 	atpPanel "github.com/jashok5/shadowsocks-go/internal/atp/panel"
 	"github.com/jashok5/shadowsocks-go/internal/model"
@@ -66,6 +67,7 @@ func TestATPDriverPreparesHTTP01WithValidCache(t *testing.T) {
 
 func TestATPDriverSyncAndSnapshot(t *testing.T) {
 	installATPTestTLSHooks(t)
+	const ruleID = 1<<32 + 7
 
 	drv := NewATPDriver(zap.NewNop())
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -80,7 +82,7 @@ func TestATPDriverSyncAndSnapshot(t *testing.T) {
 		Users: []model.User{
 			{ID: 1001, UUID: "u1001", Passwd: "p1001", NodeSpeed: 10, NodeConnector: 2},
 		},
-		Rules: []model.DetectRule{{ID: 7, Regex: "example", Type: 1}},
+		Rules: []model.DetectRule{{ID: ruleID, Regex: "example", Type: 1}},
 
 		HandshakeTimeout:      10 * time.Second,
 		IdleTimeout:           30 * time.Second,
@@ -108,6 +110,11 @@ func TestATPDriverSyncAndSnapshot(t *testing.T) {
 	if st.Rules != 1 {
 		t.Fatalf("expected 1 rule, got %d", st.Rules)
 	}
+	hits := drv.audit.Match(atpAudit.Target{Host: "example.com"})
+	if len(hits) != 1 || hits[0] != ruleID {
+		t.Fatalf("unexpected rule IDs: %v", hits)
+	}
+	drv.usage.AddDetectLog(1001, hits[0])
 
 	snap, err := drv.Snapshot(ctx)
 	if err != nil {
@@ -115,6 +122,9 @@ func TestATPDriverSyncAndSnapshot(t *testing.T) {
 	}
 	if len(snap.UserTransfer) != 0 {
 		t.Fatalf("expected empty user transfer on cold snapshot, got %d", len(snap.UserTransfer))
+	}
+	if rules := snap.UserDetect[1001]; len(rules) != 1 || rules[0] != ruleID {
+		t.Fatalf("unexpected reported rule IDs: %v", rules)
 	}
 
 	if err := drv.Close(ctx); err != nil {
