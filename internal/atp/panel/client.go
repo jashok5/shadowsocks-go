@@ -59,7 +59,16 @@ func (c *Client) PostNodeStatus(ctx context.Context, nodeID int32, body NodeStat
 }
 
 func (c *Client) PostTraffic(ctx context.Context, nodeID int32, body TrafficRequest) error {
-	return c.postJSON(ctx, "/mod_mu/users/traffic", map[string]string{"node_id": strconv.Itoa(int(nodeID))}, body, nil)
+	var out struct {
+		Ret int `json:"ret"`
+	}
+	if err := c.postJSON(ctx, "/mod_mu/users/traffic", map[string]string{"node_id": strconv.Itoa(int(nodeID))}, body, &out); err != nil {
+		return err
+	}
+	if out.Ret != 1 {
+		return fmt.Errorf("post traffic failed ret=%d", out.Ret)
+	}
+	return nil
 }
 
 func (c *Client) PostAliveIP(ctx context.Context, nodeID int32, body AliveIPRequest) error {
