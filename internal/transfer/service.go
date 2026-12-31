@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"math/rand/v2"
 	"os"
 	"regexp"
 	goRuntime "runtime"
@@ -98,12 +99,14 @@ func (s *Service) Run(ctx context.Context) error {
 		}()
 	}
 
+	nextSync := s.cfg.Sync.UpdateInterval
 	if err := s.syncOnce(ctx); err != nil {
 		s.log.Warn("first sync failed", logger.Err(err))
+		nextSync = s.failureWait()
 	}
 
 	for {
-		if !sleepContext(ctx, s.cfg.Sync.UpdateInterval) {
+		if !sleepContext(ctx, nextSync) {
 			return ctx.Err()
 		}
 		s.reloadConfigIfNeeded()
@@ -115,10 +118,11 @@ func (s *Service) Run(ctx context.Context) error {
 
 		if err := s.syncOnce(ctx); err != nil {
 			s.log.Error("sync failed", logger.Err(err))
-			wait := s.failureWait()
-			s.log.Warn("sync failed, continue with fixed update interval", zap.Duration("suggested_backoff", wait), zap.Duration("next_sync_in", s.cfg.Sync.UpdateInterval))
+			nextSync = s.failureWait()
+			s.log.Warn("sync failed, applying backoff", zap.Duration("next_sync_in", nextSync))
 		} else {
 			s.failCount.Store(0)
+			nextSync = s.cfg.Sync.UpdateInterval
 		}
 
 		if err := s.checkUpdateIfNeeded(ctx); err != nil {
@@ -254,26 +258,42 @@ func (s *Service) syncOnce(ctx context.Context) error {
 	}
 	s.log.Debug("sync phase done", zap.String("phase", "runtime_snapshot"), zap.Duration("cost", time.Since(phase)))
 
-	phase = time.Now()
-	if err := s.pushTraffic(ctx, snap.Transfer, snap.UserTransfer, snap.PortUser); err != nil {
-		s.log.Warn("push users traffic failed", logger.Err(err))
-	}
-	if err := s.api.PostNodeInfo(ctx, s.uptimeText(), s.loadText(), s.cpu.CPUPercent()); err != nil {
-		s.log.Warn("push node info failed", logger.Err(err))
-	}
 	aliveData := snap.OnlineIP
 	if len(snap.UserOnlineIP) > 0 {
 		aliveData = snap.UserOnlineIP
-	}
-	if err := s.pushAliveIP(ctx, aliveData); err != nil {
-		s.log.Warn("push alive ip failed", logger.Err(err))
 	}
 	detectData := snap.Detect
 	if len(snap.UserDetect) > 0 {
 		detectData = snap.UserDetect
 	}
-	if err := s.pushDetectLog(ctx, detectData); err != nil {
-		s.log.Warn("push detect log failed", logger.Err(err))
+	phase = time.Now()
+	g, reportCtx := errgroup.WithContext(ctx)
+	g.Go(func() error {
+		if err := s.pushTraffic(reportCtx, snap.Transfer, snap.UserTransfer, snap.PortUser); err != nil {
+			s.log.Warn("push users traffic failed", logger.Err(err))
+		}
+		return nil
+	})
+	g.Go(func() error {
+		if err := s.api.PostNodeInfo(reportCtx, s.uptimeText(), s.loadText(), s.cpu.CPUPercent()); err != nil {
+			s.log.Warn("push node info failed", logger.Err(err))
+		}
+		return nil
+	})
+	g.Go(func() error {
+		if err := s.pushAliveIP(reportCtx, aliveData); err != nil {
+			s.log.Warn("push alive ip failed", logger.Err(err))
+		}
+		return nil
+	})
+	g.Go(func() error {
+		if err := s.pushDetectLog(reportCtx, detectData); err != nil {
+			s.log.Warn("push detect log failed", logger.Err(err))
+		}
+		return nil
+	})
+	if err := g.Wait(); err != nil {
+		return err
 	}
 	s.log.Debug("sync phase done", zap.String("phase", "push_remote"), zap.Duration("cost", time.Since(phase)))
 
@@ -403,11 +423,14 @@ func (s *Service) failureWait() time.Duration {
 	base := s.cfg.Sync.FailureBaseWait
 	maxWait := s.cfg.Sync.FailureMaxWait
 	mult := math.Pow(2, float64(n-1))
-	wait := time.Duration(float64(base) * mult)
-	if wait > maxWait {
-		return maxWait
+	if base <= 0 || maxWait <= 0 {
+		return s.cfg.Sync.UpdateInterval
 	}
-	return wait
+	wait := maxWait
+	if mult < float64(maxWait)/float64(base) {
+		wait = time.Duration(float64(base) * mult)
+	}
+	return time.Duration(float64(wait) * (0.8 + rand.Float64()*0.4))
 }
 
 func sleepContext(ctx context.Context, d time.Duration) bool {

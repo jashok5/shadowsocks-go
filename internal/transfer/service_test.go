@@ -22,19 +22,19 @@ func TestFailureWaitBackoff(t *testing.T) {
 		log: zap.NewNop(),
 	}
 
-	if got := s.failureWait(); got != 100*time.Millisecond {
+	if got := s.failureWait(); got < 80*time.Millisecond || got > 120*time.Millisecond {
 		t.Fatalf("attempt1 wait=%v", got)
 	}
-	if got := s.failureWait(); got != 200*time.Millisecond {
+	if got := s.failureWait(); got < 160*time.Millisecond || got > 240*time.Millisecond {
 		t.Fatalf("attempt2 wait=%v", got)
 	}
-	if got := s.failureWait(); got != 400*time.Millisecond {
+	if got := s.failureWait(); got < 320*time.Millisecond || got > 480*time.Millisecond {
 		t.Fatalf("attempt3 wait=%v", got)
 	}
-	if got := s.failureWait(); got != 800*time.Millisecond {
+	if got := s.failureWait(); got < 640*time.Millisecond || got > 960*time.Millisecond {
 		t.Fatalf("attempt4 wait=%v", got)
 	}
-	if got := s.failureWait(); got != 800*time.Millisecond {
+	if got := s.failureWait(); got < 640*time.Millisecond || got > 960*time.Millisecond {
 		t.Fatalf("attempt5 wait should cap max, got=%v", got)
 	}
 }

@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,6 +34,10 @@ type Client struct {
 	backoff    time.Duration
 	maxBackoff time.Duration
 	log        *zap.Logger
+	usersMu    sync.Mutex
+	usersNode  int
+	usersETag  string
+	users      []model.User
 }
 
 func NewClient(httpClient *http.Client, cfg config.APIConfig) *Client {
@@ -93,10 +99,27 @@ func (c *Client) GetNodeInfo(ctx context.Context) (model.NodeInfo, error) {
 
 func (c *Client) GetUsers(ctx context.Context) ([]model.User, error) {
 	nodeID := c.getNodeID()
-	var out []model.User
+	c.usersMu.Lock()
+	defer c.usersMu.Unlock()
+
 	params := map[string]string{"node_id": strconv.Itoa(nodeID)}
-	err := c.get(ctx, "users", params, &out)
-	return out, err
+	etag := ""
+	if c.usersNode == nodeID {
+		etag = c.usersETag
+	}
+	var users []model.User
+	err := c.getResponse(ctx, "users", params, etag, func(resp *http.Response) error {
+		if resp.StatusCode == http.StatusNotModified {
+			users = slices.Clone(c.users)
+			return nil
+		}
+		if err := parseResponse(resp.Body, &users); err != nil {
+			return err
+		}
+		c.usersNode, c.usersETag, c.users = nodeID, resp.Header.Get("ETag"), slices.Clone(users)
+		return nil
+	})
+	return users, err
 }
 
 func (c *Client) GetDetectRules(ctx context.Context) ([]model.DetectRule, error) {
@@ -122,7 +145,7 @@ func (c *Client) PostUserTrafficReport(ctx context.Context, reportID string, dat
 		body["report_id"] = reportID
 	}
 	params := map[string]string{"node_id": strconv.Itoa(nodeID)}
-	return c.post(ctx, "users/traffic", params, body)
+	return c.postWithRetryJitter(ctx, "users/traffic", params, body, true)
 }
 
 func (c *Client) PostNodeInfo(ctx context.Context, uptime string, load string, cpuPercent ...*float64) error {
@@ -187,7 +210,13 @@ func (c *Client) GetUnblockIP(ctx context.Context) ([]map[string]any, error) {
 }
 
 func (c *Client) get(ctx context.Context, uri string, params map[string]string, out any) error {
-	return c.doWithRetry(ctx, func(attemptCtx context.Context) error {
+	return c.getResponse(ctx, uri, params, "", func(resp *http.Response) error {
+		return parseResponse(resp.Body, out)
+	})
+}
+
+func (c *Client) getResponse(ctx context.Context, uri string, params map[string]string, etag string, read func(*http.Response) error) error {
+	return c.doWithRetry(ctx, false, func(attemptCtx context.Context) error {
 		fullURL, err := c.buildURL(uri, params)
 		if err != nil {
 			return err
@@ -196,25 +225,32 @@ func (c *Client) get(ctx context.Context, uri string, params map[string]string, 
 		if err != nil {
 			return fmt.Errorf("new request: %w", err)
 		}
+		if etag != "" {
+			req.Header.Set("If-None-Match", etag)
+		}
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
 			return fmt.Errorf("request failed: %w", err)
 		}
 		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode != http.StatusOK && !(etag != "" && resp.StatusCode == http.StatusNotModified) {
 			body, _ := io.ReadAll(resp.Body)
 			return classifyHTTPError(resp.StatusCode, string(body))
 		}
-		return parseResponse(resp.Body, out)
+		return read(resp)
 	})
 }
 
 func (c *Client) post(ctx context.Context, uri string, params map[string]string, payload any) error {
+	return c.postWithRetryJitter(ctx, uri, params, payload, false)
+}
+
+func (c *Client) postWithRetryJitter(ctx context.Context, uri string, params map[string]string, payload any, jitter bool) error {
 	b, err := json.Marshal(payload)
 	if err != nil {
 		return fmt.Errorf("marshal payload: %w", err)
 	}
-	return c.doWithRetry(ctx, func(attemptCtx context.Context) error {
+	return c.doWithRetry(ctx, jitter, func(attemptCtx context.Context) error {
 		fullURL, err := c.buildURL(uri, params)
 		if err != nil {
 			return err
@@ -291,7 +327,7 @@ func (e nonRetryableError) Error() string { return e.err.Error() }
 
 func (e nonRetryableError) Unwrap() error { return e.err }
 
-func (c *Client) doWithRetry(ctx context.Context, fn func(context.Context) error) error {
+func (c *Client) doWithRetry(ctx context.Context, jitter bool, fn func(context.Context) error) error {
 	retryMax, backoff, maxBackoff, log := c.getRetryPolicy()
 	maxAttempt := retryMax + 1
 	if maxAttempt <= 0 {
@@ -317,6 +353,9 @@ func (c *Client) doWithRetry(ctx context.Context, fn func(context.Context) error
 			break
 		}
 		wait := min(backoff*time.Duration(1<<(attempt-1)), maxBackoff)
+		if jitter && wait > 0 {
+			wait -= time.Duration(rand.Int64N(int64(wait/2) + 1))
+		}
 		log.Debug("api call retrying", zap.Int("attempt", attempt), zap.Duration("wait", wait), zap.Error(err))
 		t := time.NewTimer(wait)
 		select {
